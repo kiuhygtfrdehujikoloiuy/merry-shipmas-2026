@@ -78,39 +78,120 @@ export function boldBestSpan(query, body) {
 // Mechanical masking for the public mirror: phone/email/URL paths.
 // Noun-to-emoji masking is done by the brain agent (public_text);
 // this is the deterministic floor that always applies.
+const KEEP_CAP = new Set(("monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december " +
+  "ship today tomorrow yesterday buy email send call meet book pay check add also the this that dentist report milk eggs keys office meeting home work school morning evening night deadline task note memo got").split(" "));
 export function maskMechanical(text) {
   return String(text || "")
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "📧")
     .replace(/\+?\d[\d\s-]{7,}\d/g, "📞")
-    .replace(/https?:\/\/[^\s]+/g, "🔗");
+    .replace(/https?:\/\/[^\s]+/g, "🔗")
+    // Sentence-initial capitalised word: mask unless a common starter,
+    // so "Tanaka said..." / "Alex report:..." cannot leak when the brain
+    // misses the name, while "Email the report..." stays readable.
+    .replace(/(^|[.!?]\s+|\n\s*)([A-Z][a-z]{2,})(?=[\s,.!?:]|$)/g,
+      (m, pre, w) => pre + (KEEP_CAP.has(w.toLowerCase()) ? w : "👤"))
+    .replace(/(?<![.!?]\s|^)(?<=\s)[A-Z][a-z]{2,}(?=[\s,.!?]|$)/g,
+      (w) => KEEP_CAP.has(w.toLowerCase()) ? w : "👤");
+}
+
+// Deterministic public-mirror construction: the brain only NAMES the
+// proper nouns (with a fitting emoji each); the Worker rebuilds the
+// mirror text from the ORIGINAL note, replacing exactly those spans.
+// Common nouns, verbs, dates and every sentence of a multi-content
+// note therefore survive by construction, not by prompt compliance.
+// Returns "" when no usable proper-noun list was supplied, so callers
+// can fall back to the brain's public_text / placeholder.
+// Script-decidable validation of brain-named proper nouns. The brain
+// proposes; the Worker disposes. Rejected: spans not in the original,
+// date/time words and common verbs/nouns (ship, today, report...),
+// version tags (v1), all-lowercase latin words (proper nouns in latin
+// script carry a capital, acronym, or digit+capital shape; lowercase
+// brands are the known false-negative, accepted to stop verb masking),
+// and emoji fields containing letters/digits.
+const NOT_PROPER = new Set(("ship today tomorrow yesterday buy email send call meet book pay check " +
+  "report milk eggs keys office meeting dentist home work school morning evening night " +
+  "monday tuesday wednesday thursday friday saturday sunday january february march april " +
+  "may june july august september october november december deadline task note memo").split(" "));
+export function validateProperNouns(body, properNouns) {
+  const text = String(body || "");
+  if (!Array.isArray(properNouns)) return [];
+  const seen = new Set(); const out = [];
+  for (const p of properNouns) {
+    if (!p || typeof p.text !== "string") continue;
+    const t = p.text.trim();
+    const emoji = String(p.emoji || "👤").trim();
+    if (!t || t.length > 60 || !text.includes(t) || seen.has(t)) continue;
+    if (/[A-Za-z0-9]/.test(emoji) || emoji.length > 8) continue;
+    const lower = t.toLowerCase();
+    if (NOT_PROPER.has(lower)) continue;
+    if (/^v\d+(\.\d+)*$/i.test(t)) continue;              // version tag
+    if (/^\d{1,2}[:\/]\d{1,2}/.test(t)) continue;          // time/date
+    if (/^[a-z][a-z'-]*$/.test(t)) continue;                  // lowercase latin word
+    if (t.split(/\s+/).every((w) => NOT_PROPER.has(w.toLowerCase()))) continue;
+    seen.add(t); out.push({ text: t, emoji });
+  }
+  return out.sort((a, b) => b.text.length - a.text.length);
+}
+
+export function buildPublicText(body, properNouns) {
+  const text = String(body || "").trim();
+  if (!text) return "";
+  const spans = validateProperNouns(text, properNouns);
+  // Japanese + no validated spans: a missed Japanese proper noun would
+  // leak verbatim, so placeholder. Latin + no spans: mechanical mask of
+  // the ORIGINAL (capitalised names -> 👤); never the brain's free-form
+  // public_text, which is what produced "🚀 v1 📅 today".
+  if (!spans.length && /[぀-ヿ㐀-鿿]/.test(text)) return "";
+  let out = text;
+  for (const s of spans) out = out.split(s.text).join(s.emoji);
+  return maskMechanical(out).slice(0, 280);
 }
 
 export function parseExtraction(replyText, body) {
-  // Public mirror must never carry raw nouns: until the brain returns a
-  // noun-to-emoji public_text, the only public form is this placeholder.
-  const fallback = { title: String(body || "").slice(0, 40), keywords: keywords(body), when: "", where: "", deadline: "", effortMinutes: 0, publicText: "📥", researchMemo: "", sourceUrl: "" };
+  const fallbackItem = { cycle: "", title: String(body || "").length > 40 ? String(body).slice(0, 40) + "…" : String(body || ""), keywords: keywords(body), when: "", where: "", deadline: "", effortMinutes: 0, body: String(body || "") };
+  const fallback = { ...fallbackItem, items: [fallbackItem], publicText: buildPublicText(body, []) || "📥", properNouns: [], researchMemo: "", sourceUrl: "" };
   try {
     const cleaned = String(replyText || "").replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
     const parsed = JSON.parse(cleaned);
-    const kw = Array.isArray(parsed.keywords)
-      ? parsed.keywords.map((k) => String(k).slice(0, 40)).filter(Boolean).slice(0, 12)
-      : [];
+    const norm = (o) => {
+      const kw = Array.isArray(o.keywords) ? o.keywords.map((k) => String(k).slice(0, 40)).filter(Boolean).slice(0, 12) : [];
+      return {
+        title: String(o.title || fallbackItem.title).slice(0, 80),
+        keywords: kw.length ? [...new Set([...kw, ...keywords(o.span || o.body || body)])].slice(0, 24) : keywords(o.span || o.body || body),
+        when: String(o.when || "").slice(0, 60),
+        where: String(o.where || "").slice(0, 80),
+        deadline: String(o.deadline || "").slice(0, 60),
+        effortMinutes: Math.max(0, Math.min(100000, Number(o.effort_minutes) || 0)),
+        cycle: String(o.cycle || "").slice(0, 60),
+        body: String(o.span || o.body || body).slice(0, 2000),
+      };
+    };
+    let items = Array.isArray(parsed.items) && parsed.items.length ? parsed.items.slice(0, 10).map(norm) : [norm(parsed)];
+    // Deterministic split fallback (hosted brain may predate items[]):
+    // multiple sentences each carrying a deadline cue -> one item each.
+    if (items.length === 1) {
+      const sents = String(body || "").split(/(?<=[。！？.!?\n])|\s+(?:and|also|そして|あと)\s+/i).map(x=>x.trim()).filter(Boolean);
+      const cue = /(by|before|deadline|tomorrow|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}:\d{2}|明日|今日|期限|まで)/i;
+      const withCue = sents.filter(x => cue.test(x));
+      if (sents.length >= 2 && withCue.length >= 2) {
+        items = sents.map(sent => {
+          const dl = sent.match(/(?:by|before)\s+[^,.。]+|tomorrow[^,.。]*|today[^,.。]*|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)[^,.。]*|明日[^、。]*|今日[^、。]*/i);
+          return { title: sent.length > 60 ? sent.slice(0,60)+"…" : sent, keywords: keywords(sent), when:"", where:"", deadline: dl ? dl[0].trim() : "", effortMinutes: 0, cycle:"", body: sent };
+        });
+      }
+    }
     return {
-      title: String(parsed.title || fallback.title).slice(0, 80),
-      keywords: kw.length ? [...new Set([...kw, ...fallback.keywords])].slice(0, 24) : fallback.keywords,
-      // Kept in natural form ("December 20 at 3pm" / "12月20日15時")
-      // so iMessage Data Detectors can linkify them in the reply.
-      when: String(parsed.when || "").slice(0, 60),
-      where: String(parsed.where || "").slice(0, 80),
-      deadline: String(parsed.deadline || "").slice(0, 60),
-      effortMinutes: Math.max(0, Math.min(100000, Number(parsed.effort_minutes) || 0)),
-      publicText: parsed.public_text ? maskMechanical(String(parsed.public_text)).slice(0, 200) : fallback.publicText,
+      ...items[0], items,
+      // public_text from the brain is deliberately NOT used: free-form
+      // rewriting is the failure mode (verbs/dates emoji-fied, content
+      // dropped). Mirror = original + validated proper-noun spans, or
+      // placeholder when that cannot be built safely (Japanese).
+      publicText: buildPublicText(body, parsed.proper_nouns) || fallback.publicText,
+      properNouns: validateProperNouns(body, parsed.proper_nouns),
       researchMemo: String(parsed.research_memo || "").slice(0, 1000),
       sourceUrl: /^https:\/\//.test(String(parsed.source_url || "")) ? String(parsed.source_url).slice(0, 500) : "",
     };
-  } catch {
-    return fallback;
-  }
+  } catch { return fallback; }
 }
 
 export function confirmationReply(extraction, japanese = true) {
@@ -155,8 +236,29 @@ export function parseDeadline(text, nowMs) {
     const base = Date.UTC(jst.getUTCFullYear(), jst.getUTCMonth(), jst.getUTCDate());
     return base + add * 86400e3 + 14 * 3600e3 + 59 * 60e3 - 9 * 3600e3 + 9 * 3600e3;
   }
-  if (/明日|tomorrow/i.test(t)) return nowMs + 86400e3;
-  if (/今日|today/i.test(t)) return nowMs + 6 * 3600e3;
+  const timeOf = () => {
+    const tm = t.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i) || t.match(/(\d{1,2}):(\d{2})/);
+    if (!tm) return null;
+    let h = +tm[1]; const min = +(tm[2] || 0);
+    if (/pm/i.test(tm[3] || "") && h < 12) h += 12;
+    if (/am/i.test(tm[3] || "") && h === 12) h = 0;
+    return { h, min };
+  };
+  const jstDay = (addDays) => {
+    const tm = timeOf();
+    const base = Date.UTC(jst.getUTCFullYear(), jst.getUTCMonth(), jst.getUTCDate() + addDays);
+    // JST wall time -> UTC epoch: subtract 9h. No time = 23:59 JST.
+    return base + ((tm ? tm.h : 23) - 9) * 3600e3 + (tm ? tm.min : 59) * 60e3;
+  };
+  const enWd = { sunday:0, monday:1, tuesday:2, wednesday:3, thursday:4, friday:5, saturday:6 };
+  m = t.match(/\b(next\s+)?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i);
+  if (m) {
+    let add = (enWd[m[2].toLowerCase()] - jst.getUTCDay() + 7) % 7;
+    if (m[1]) add += 7;
+    return jstDay(add);
+  }
+  if (/明日|tomorrow/i.test(t)) return timeOf() ? jstDay(1) : nowMs + 86400e3;
+  if (/今日|today/i.test(t)) return timeOf() ? jstDay(0) : nowMs + 6 * 3600e3;
   return null;
 }
 
@@ -170,12 +272,49 @@ export function whatNowReply(items, nowMs, japanese = true) {
     })
     .filter((s) => s.item.title || s.item.body)
     .sort((a, b) => b.score - a.score)
+    .filter((s, i, arr) => {
+      const norm = (v) => String(v || "").toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u3400-\u9fff]+/g, " ").trim();
+      const key = norm(s.item.title || s.item.body) + "|" + norm(s.item.deadline || s.item.when_text || s.item.when);
+      return arr.findIndex((t) => norm(t.item.title || t.item.body) + "|" + norm(t.item.deadline || t.item.when_text || t.item.when) === key) === i;
+    })
     .slice(0, 3);
   if (!scored.length) return japanese ? "まだ何も投げられていない。まず投げてみて。" : "Nothing tossed in yet.";
   const head = japanese ? "いまやるならこの順:" : "Do these first:";
   const lines = scored.map((s, i) => {
     const dl = s.item.deadline || s.item.when_text || "";
-    return `${i + 1}. ${s.item.title || s.item.body.slice(0, 40)}${dl ? ` (${dl})` : ""}${s.effort ? ` 約${s.effort}分` : ""}`;
+    return `${i + 1}. ${s.item.title || s.item.body.slice(0, 40)}${dl ? ` (${dl})` : ""}${s.effort ? (japanese ? ` 約${s.effort}分` : ` ~${s.effort} min`) : ""}`;
+  });
+  return [head, ...lines].join("\n");
+}
+
+// --- Event pages (aggregation) ---
+const STOP = new Set("the a an to by for of on in at and or is it this that tomorrow today monday tuesday wednesday thursday friday saturday sunday 明日 今日".split(" "));
+export function pageMatchScore(item, page) {
+  const ik = new Set([...(item.keywords||[]), ...keywords(item.title||"")].filter(k=>!STOP.has(k)));
+  const pk = new Set([...(page.keywords||[]), ...keywords(page.title||"")].filter(k=>!STOP.has(k)));
+  let shared = 0; for (const k of ik) if (pk.has(k)) shared += k.length >= 3 ? 2 : 1;
+  // Substring/keyword containment either direction counts: a short
+  // target like "dentist" must match page "Book dentist appointment"
+  // even though one shared keyword alone scores below threshold.
+  const it = (item.title||"").toLowerCase(), pt = (page.title||"").toLowerCase();
+  if (it && pt && (pt.includes(it) || it.includes(pt))) shared += 4;
+  else {
+    for (const k of ik) if (k.length >= 3 && pt.includes(k)) { shared += 2; break; }
+    for (const k of pk) if (k.length >= 3 && it.includes(k)) { shared += 2; break; }
+  }
+  return shared;
+}
+export function matchPage(item, pages) {
+  let best = null, bestScore = 0;
+  for (const pg of pages) { const sc = pageMatchScore(item, pg); if (sc > bestScore) { best = pg; bestScore = sc; } }
+  return bestScore >= 4 ? best : null;
+}
+export function memoryReply(pages, japanese = true) {
+  if (!pages.length) return japanese ? "未完了のページはない。" : "No open pages.";
+  const head = japanese ? `MEMORY（未完了 ${pages.length}件）:` : `MEMORY (${pages.length} open):`;
+  const lines = pages.map((pg, i) => {
+    const bits = [pg.deadline, pg.effort_minutes ? (japanese ? `約${pg.effort_minutes}分` : `~${pg.effort_minutes} min`) : "", pg.cycle].filter(Boolean).join(" / ");
+    return `${i+1}. ${pg.title}${bits ? ` (${bits})` : ""}`;
   });
   return [head, ...lines].join("\n");
 }

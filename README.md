@@ -16,5 +16,5 @@ Companion: https://tossbox-merryshipmas2026.c8ev9.workers.dev/
 
 Secrets are never in this repo; they are injected via platform secret stores.
 
-Version: v0 (pre-submission). Shipmas versions: v1 = first shipped version
-in the app, then feedback-tied updates. Git tags match Shipmas versions.
+Version: v1 (first version shipped in the app, 2026-12-18). Shipmas
+versions: v1 = first shipped version, then feedback-tied updates.

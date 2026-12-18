@@ -20,13 +20,15 @@ textarea{width:100%;min-height:5rem}button{padding:.6rem 1.2rem}
 Agentverse (via ACP) returns a testable hypothesis, data to collect, a
 verification method, and live paper-search material.</p>
 <textarea id="q" placeholder="Does a 20-minute nap improve afternoon memory for university students?"></textarea>
-<p><button id="go">Ask the agent</button> <span id="st"></span></p>
+<p><button id="go">Ask the agent</button> <button id="idea" type="button">Give me an idea</button> <span id="st"></span></p>
 <div id="bar" style="display:none;height:6px;background:#e8e8e3;border-radius:3px;overflow:hidden;margin:.5rem 0">
 <div id="fill" style="height:100%;width:0;background:#6b5ce7;transition:width .5s"></div></div>
 <div id="out"></div>
-<p><a href="https://asi1.ai/agent1qd3j5cjc8p4t3yru9zfnll2k0fm408waw2evryh3t8wckwc3dl4lyh0cugq">Daily Science on ASI:One</a></p>
+<p><a href="https://asi1.ai/ai/dailyscience-shipmas">Daily Science on ASI:One</a></p>
 <script>
 const q=document.getElementById('q'),st=document.getElementById('st'),out=document.getElementById('out');
+const IDEAS=['Does a 20-minute nap improve afternoon memory for university students?','Does reviewing notes within 24 hours improve exam scores?','Does walking to campus improve morning concentration vs taking the bus?','Does studying with background music help or hurt recall?','Does a short walk after lunch reduce afternoon sleepiness?','Does writing a daily journal improve sleep quality?','Does morning sunlight improve mood during winter?','Does spacing study sessions improve long-term retention?'];
+document.getElementById('idea').onclick=()=>{q.value=IDEAS[Math.floor(Math.random()*IDEAS.length)];q.focus();};
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
 function inline(s){return esc(s)
   .replace(/\\[([^\\]]+)\\]\\((https?:[^)\\s]+)\\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>')
