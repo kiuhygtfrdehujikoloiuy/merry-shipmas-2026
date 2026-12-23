@@ -57,12 +57,18 @@ export function rankCandidates(query, items, limit = 5) {
     .slice(0, limit);
 }
 
-// Pick the sentence of the stored body that best matches the query and
-// bold it, so the thread reply shows *where* the answer sits.
-export function boldBestSpan(query, body) {
+// --- Source workflow (split stages, code-owned) ---
+// Stage 1: select candidate originals (rankCandidates / page match).
+// Stage 2: locate the exact span IN CODE from the stored original.
+// Stage 3: verify the span is a verbatim substring before rendering.
+// The AI never writes or locates a quote; an unverified span is never
+// rendered as evidence.
+export function locateSourceSpan(query, body) {
   const text = String(body || "");
+  if (!text.trim()) return null;
   const sentences = text.split(/(?<=[。！？.!?\n])/).map((s) => s.trim()).filter(Boolean);
-  if (sentences.length <= 1) return `**${text.trim()}**`;
+  if (!sentences.length) return null;
+  if (sentences.length === 1) return sentences[0];
   const qk = keywords(query);
   let best = sentences[0], bestScore = -1;
   for (const s of sentences) {
@@ -70,7 +76,27 @@ export function boldBestSpan(query, body) {
     const score = qk.filter((k) => sk.has(k)).length;
     if (score > bestScore) { best = s; bestScore = score; }
   }
+  return best;
+}
+export function verifiedSourceLine(query, body, japanese = true) {
+  const span = locateSourceSpan(query, body);
+  if (!span || !String(body || "").includes(span)) return "";
+  return `${japanese ? "出典" : "Source"}: **${span}**`;
+}
+// Pick the sentence of the stored body that best matches the query and
+// bold it, so the thread reply shows *where* the answer sits.
+export function boldBestSpan(query, body) {
+  const text = String(body || "");
+  const best = locateSourceSpan(query, text);
+  if (!best) return text;
   return text.replace(best, `**${best}**`);
+}
+// Untimed info lives in its own frame: no deadline and no cycle.
+// (Effort alone does not make it a timed task.) When a later update
+// adds a deadline/cycle to the same page it moves to the timed frame
+// automatically, because the frame is derived, not stored.
+export function isUntimed(item) {
+  return !(item?.deadline || item?.when_text || item?.when || item?.cycle);
 }
 
 // Validate the brain agent's EXTRACT reply. Anything malformed falls
@@ -263,14 +289,19 @@ export function parseDeadline(text, nowMs) {
 }
 
 export function whatNowReply(items, nowMs, japanese = true) {
-  const scored = items
+  const usable = items.filter((it) => it.title || it.body);
+  // Untimed info is a separate frame: it never enters the do-now
+  // ranking (a large untimed idea must not outrank a near deadline);
+  // it is listed after, clearly labelled.
+  const timed = usable.filter((it) => !isUntimed(it));
+  const untimed = usable.filter((it) => isUntimed(it));
+  const scored = timed
     .map((item) => {
       const dl = parseDeadline(item.deadline || item.when_text || item.when || "", nowMs);
       const effort = item.effort_minutes || item.effortMinutes || 30;
       const hoursLeft = dl ? Math.max(1, (dl - nowMs) / 3600e3) : 24 * 30;
       return { item, dl, effort, score: effort / hoursLeft };
     })
-    .filter((s) => s.item.title || s.item.body)
     .sort((a, b) => b.score - a.score)
     .filter((s, i, arr) => {
       const norm = (v) => String(v || "").toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u3400-\u9fff]+/g, " ").trim();
@@ -278,13 +309,32 @@ export function whatNowReply(items, nowMs, japanese = true) {
       return arr.findIndex((t) => norm(t.item.title || t.item.body) + "|" + norm(t.item.deadline || t.item.when_text || t.item.when) === key) === i;
     })
     .slice(0, 3);
-  if (!scored.length) return japanese ? "まだ何も投げられていない。まず投げてみて。" : "Nothing tossed in yet.";
-  const head = japanese ? "いまやるならこの順:" : "Do these first:";
-  const lines = scored.map((s, i) => {
-    const dl = s.item.deadline || s.item.when_text || "";
-    return `${i + 1}. ${s.item.title || s.item.body.slice(0, 40)}${dl ? ` (${dl})` : ""}${s.effort ? (japanese ? ` 約${s.effort}分` : ` ~${s.effort} min`) : ""}`;
-  });
-  return [head, ...lines].join("\n");
+  if (!usable.length) return japanese ? "まだ何も投げられていない。まず投げてみて。" : "Nothing tossed in yet.";
+  const lines = [];
+  if (scored.length) {
+    lines.push(japanese ? "いまやるならこの順:" : "Do these first:");
+    scored.forEach((s, i) => {
+      const dl = s.item.deadline || s.item.when_text || s.item.cycle || "";
+      // Show the resolved date so the order is checkable (era: a
+      // "tomorrow morning" item after a Friday item looked wrong
+      // because the resolved dates were hidden).
+      const resolved = s.dl ? new Date(s.dl + 9 * 3600e3).toISOString().slice(0, 16).replace("T", " ") : "";
+      const when = resolved && !dl.includes(resolved.slice(0, 10)) ? `${dl} → ${resolved}` : (dl || resolved);
+      lines.push(`${i + 1}. ${s.item.title || s.item.body.slice(0, 40)}${when ? ` (${when})` : ""}${s.effort ? (japanese ? ` 約${s.effort}分` : ` ~${s.effort} min`) : ""}`);
+      const src = s.item.sourceBody ? verifiedSourceLine(s.item.title || "", s.item.sourceBody, japanese) : "";
+      if (src) lines.push(`   ${src}`);
+    });
+  }
+  if (untimed.length) {
+    lines.push(japanese ? "時間未定（別枠）:" : "No time set (separate frame):");
+    untimed.slice(0, 5).forEach((it) => {
+      lines.push(`- ${it.title || String(it.body).slice(0, 40)}`);
+      const src = it.sourceBody ? verifiedSourceLine(it.title || "", it.sourceBody, japanese) : "";
+      if (src) lines.push(`   ${src}`);
+    });
+    if (untimed.length > 5) lines.push(japanese ? `…ほか${untimed.length - 5}件（MEMORYで全文）` : `…and ${untimed.length - 5} more (ask MEMORY for all)`);
+  }
+  return lines.join("\n");
 }
 
 // --- Event pages (aggregation) ---
@@ -309,12 +359,43 @@ export function matchPage(item, pages) {
   for (const pg of pages) { const sc = pageMatchScore(item, pg); if (sc > bestScore) { best = pg; bestScore = sc; } }
   return bestScore >= 4 ? best : null;
 }
+function pageLine(pg, i, japanese) {
+  const bits = [pg.deadline, pg.effort_minutes ? (japanese ? `約${pg.effort_minutes}分` : `~${pg.effort_minutes} min`) : "", pg.cycle].filter(Boolean).join(" / ");
+  return `${i+1}. ${pg.title}${bits ? ` (${bits})` : ""}`;
+}
 export function memoryReply(pages, japanese = true) {
   if (!pages.length) return japanese ? "未完了のページはない。" : "No open pages.";
-  const head = japanese ? `MEMORY（未完了 ${pages.length}件）:` : `MEMORY (${pages.length} open):`;
-  const lines = pages.map((pg, i) => {
-    const bits = [pg.deadline, pg.effort_minutes ? (japanese ? `約${pg.effort_minutes}分` : `~${pg.effort_minutes} min`) : "", pg.cycle].filter(Boolean).join(" / ");
-    return `${i+1}. ${pg.title}${bits ? ` (${bits})` : ""}`;
-  });
-  return [head, ...lines].join("\n");
+  const timed = pages.filter((pg) => !isUntimed(pg));
+  const untimed = pages.filter((pg) => isUntimed(pg));
+  const lines = [japanese ? `MEMORY（未完了 ${pages.length}件）:` : `MEMORY (${pages.length} open):`];
+  if (timed.length) {
+    lines.push(japanese ? "時間のあるもの:" : "Timed:");
+    timed.forEach((pg, i) => lines.push(pageLine(pg, i, japanese)));
+  }
+  if (untimed.length) {
+    lines.push(japanese ? "時間未定（別枠）:" : "No time set (separate frame):");
+    untimed.forEach((pg, i) => lines.push(pageLine(pg, i, japanese)));
+  }
+  return lines.join("\n");
+}
+// Full MEMORY: every open page, timed frame then untimed frame, each
+// with its verified source span from the linked original. Used when a
+// reply does not arrive in time, so the user still sees everything.
+export function memoryFullReply(pages, japanese = true) {
+  if (!pages.length) return japanese ? "MEMORY全文: 未完了のページはない。" : "MEMORY (full): no open pages.";
+  const timed = pages.filter((pg) => !isUntimed(pg));
+  const untimed = pages.filter((pg) => isUntimed(pg));
+  const lines = [japanese ? `MEMORY全文（未完了 ${pages.length}件）:` : `MEMORY, full text (${pages.length} open):`];
+  const section = (label, list) => {
+    if (!list.length) return;
+    lines.push(label);
+    list.forEach((pg, i) => {
+      lines.push(pageLine(pg, i, japanese));
+      const src = pg.sourceBody ? verifiedSourceLine(pg.title || "", pg.sourceBody, japanese) : "";
+      if (src) lines.push(`   ${src}`);
+    });
+  };
+  section(japanese ? "時間のあるもの:" : "Timed:", timed);
+  section(japanese ? "時間未定（別枠）:" : "No time set (separate frame):", untimed);
+  return lines.join("\n");
 }

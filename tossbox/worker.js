@@ -1,4 +1,4 @@
-import { classify, keywords, rankCandidates, parseExtraction, maskMechanical, confirmationReply, askReply, whatNowReply, matchPage, memoryReply, boldBestSpan, parseDeadline } from "./core.mjs";
+import { classify, keywords, rankCandidates, parseExtraction, maskMechanical, confirmationReply, askReply, whatNowReply, matchPage, memoryReply, memoryFullReply, verifiedSourceLine, isUntimed, boldBestSpan, parseDeadline } from "./core.mjs";
 import { identityFromSeed, buildChatEnvelope, verifyEnvelope, decodePayload, signData, signDigestHex, sha256Bytes, ACK_SCHEMA_DIGEST, CHAT_SCHEMA_DIGEST, CHAT_PROTOCOL_DIGEST } from "./acp.mjs";
 
 const LINQ_NUMBER = "+14152945550";
@@ -26,12 +26,18 @@ button{background:#0b84ff;color:#fff;border:0;border-radius:999px;padding:.65rem
 .turn{margin:.3rem 0}
 </style></head><body>
 <h1>Tossbox</h1>
+<p><b>Don't think, Toss. Don't think, Ask.</b></p>
 <p>Toss text into the thread — notes, tasks, deadlines. Get light.
 Ask later in plain words, or ask "what should I do now?" and Tossbox answers
 from what you tossed, with the source shown.</p>
-<p style="font-size:.85rem;color:#555">Posts are deleted after 30 days.</p>
+<ol style="font-size:.9rem;color:#333;margin:.4rem 0">
+<li>Toss anything: a task, a note, an idea. You get an immediate "Recorded:" reply.</li>
+<li>Ask in plain words, or "what should I do now?" Timed tasks rank first; untimed info sits in its own frame.</li>
+<li>Every answer shows its source from your own toss. Reactions: 👀 seen, 🤔 thinking, ✅ recorded.</li>
+</ol>
+<p style="font-size:.85rem;color:#555">Posts are deleted after 30 days. This page is a public demo: the "Everyone's conversation" mirror below is visible to anyone with this link, with proper nouns masked. A masked version of tossed text can appear there, so do not toss secrets.</p>
 <p><a class="start" id="start-btn" href="sms:${LINQ_NUMBER}?&body=START">START</a></p>
-<p style="font-size:.9rem"><a href="/api/health">/api/health</a> · <a href="/api/turns">/api/turns</a> · <a href="#" id="link-turns">Everyone's conversation</a></p>
+<p style="font-size:.9rem"><a href="/api/health">/api/health</a> · <a href="/api/turns">/api/turns</a> · <a href="#" id="link-turns">Everyone's conversation</a> · <a href="/changelog">Version history v1.x</a></p>
 <div style="display:flex;gap:.5rem;margin:.8rem 0">
 <button id="tab-demo" type="button">Demo</button>
 <button id="tab-turns" type="button" style="background:#e9e9eb;color:#111">Everyone's conversation</button>
@@ -47,9 +53,17 @@ from what you tossed, with the source shown.</p>
 <button type="button" class="scen" data-text="what should I do now?">6. what should I do now?</button>
 </div>
 <div class="composer"><textarea id="q" placeholder="iMessage"></textarea><button id="go">Send</button></div>
+<div style="font-size:.85rem;color:#555;display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
+<label>Send key:
+<select id="sendkey">
+<option value="enter">Enter</option>
+<option value="ctrl">Ctrl+Enter</option>
+</select></label>
+<span id="sendkey-hint"></span>
+</div>
 </div>
 <div id="pane-turns" style="display:none">
-<p style="font-size:.85rem;color:#555">Proper nouns are masked with emoji in this public mirror.</p>
+<p style="font-size:.85rem;color:#555">Public mirror: anyone with this link can read these turns. Proper nouns are masked with emoji, and a masked version of tossed text can appear here.</p>
 <div class="thread" id="turns">loading...</div>
 </div>
 <script>
@@ -78,6 +92,23 @@ function showScen(){scenBtns.forEach(function(b,i){b.style.display=i===scenIdx?'
 showScen();
 scenBtns.forEach(function(b){b.onclick=function(){document.getElementById('q').value=b.dataset.text;scenIdx=Math.min(scenIdx+1,scenBtns.length);showScen();document.getElementById('go').click();};});
 var sendChain=Promise.resolve();
+// Send key: user-selectable. Default by client locale: IME locales
+// (ja/zh/ko) default to Ctrl+Enter so Enter can confirm conversion;
+// other locales default to Enter. Choice persists in localStorage.
+var sendKeySel=document.getElementById('sendkey');
+function sendKeyHint(){document.getElementById('sendkey-hint').textContent=sendKeySel.value==='ctrl'?'(Enter = new line)':'(Shift+Enter = new line)';}
+try{
+  var savedKey=localStorage.getItem('tossbox-sendkey');
+  if(savedKey==='enter'||savedKey==='ctrl')sendKeySel.value=savedKey;
+  else sendKeySel.value=/^(ja|zh|ko)/i.test(navigator.language||'')?'ctrl':'enter';
+}catch(e){sendKeySel.value=/^(ja|zh|ko)/i.test(navigator.language||'')?'ctrl':'enter';}
+sendKeyHint();
+sendKeySel.onchange=function(){try{localStorage.setItem('tossbox-sendkey',sendKeySel.value);}catch(e){}sendKeyHint();};
+document.getElementById('q').addEventListener('keydown',function(e){
+  if(e.key!=='Enter'||e.isComposing)return;
+  var send=sendKeySel.value==='ctrl'?(e.ctrlKey||e.metaKey):!e.shiftKey;
+  if(send){e.preventDefault();document.getElementById('go').click();}
+});
 document.getElementById('go').onclick=function(){var q=document.getElementById('q');var text=q.value.trim();if(!text)return;q.value='';var mine=bubble(text,'me');var react=document.createElement('span');react.className='react';react.textContent='';mine.appendChild(react);sendChain=sendChain.then(function(){return doSend(text,mine,react);});};
 async function doSend(text,mine,react){
   var go=document.getElementById('go');
@@ -86,6 +117,12 @@ async function doSend(text,mine,react){
   setTimeout(function(){if(!react.textContent)react.textContent='👀';},700);var askLike=/[?？]\s*$|\b(what|when|where|who|which|find|search|memory|done)\b|何をしたら|何すれば|教えて|探して|完了|未完了一覧/i.test(text);
   if(askLike)react.textContent='🤔';
   var typing=bubble('…','them typing');
+  // No response for a while: show the full MEMORY instead of silence.
+  var memTimer=setTimeout(function(){
+    fetch('/api/memory',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({demo_id:(window.tossboxDemoId||(window.tossboxDemoId=crypto.randomUUID()))})})
+      .then(r=>r.json()).then(m=>{if(m.reply)bubble(m.reply,'them');}).catch(()=>{});
+  },12000);
   try{
   var d=null;
   for(var attempt=0;attempt<2&&!d;attempt++){
@@ -95,10 +132,12 @@ async function doSend(text,mine,react){
       d=await r.json();
     }catch(e){ if(attempt===1) throw e; await new Promise(function(res){setTimeout(res,1000);}); }
   }
+  clearTimeout(memTimer);
   typing.remove();
-  react.textContent='👀';
-  if(d.kind!=='dump'){bubble(d.reply||d.error||'','them');}loadTurns();
-  }catch(e){typing.remove();react.textContent='👀';bubble('Something went wrong. Try again.','them');}
+  react.textContent=d.kind==='dump'?'✅':'👀';
+  // Dump confirmation is shown too: what was recorded, right away.
+  if(d.reply)bubble(d.reply,'them');loadTurns();
+  }catch(e){clearTimeout(memTimer);typing.remove();react.textContent='👀';bubble('Something went wrong. Try again.','them');}
   
   
 };
@@ -295,6 +334,40 @@ async function openPages(env, person) {
   return rows.map(r => ({ ...r, keywords: JSON.parse(r.keywords || "[]"), proper_nouns: JSON.parse(r.proper_nouns || "[]") }));
 }
 
+// Source stage 1+2: attach each page's latest linked original; the
+// exact span is located and verified in core (verifiedSourceLine).
+async function attachSources(env, pages) {
+  for (const pg of pages) {
+    const src = await env.DB.prepare(
+      "SELECT posts.body AS body FROM page_posts JOIN posts ON posts.id=page_posts.post_id WHERE page_posts.page_id=? AND posts.deleted_at IS NULL ORDER BY posts.id DESC LIMIT 1"
+    ).bind(pg.id).first();
+    if (src?.body) pg.sourceBody = src.body;
+  }
+  return pages;
+}
+async function memoryFullFor(env, person, japanese) {
+  const pages = await attachSources(env, await openPages(env, person));
+  return memoryFullReply(pages, japanese);
+}
+// Source stage for free-form CHAT replies: the brain no longer quotes;
+// code selects the relevant pages and appends verified source lines.
+async function appendVerifiedSources(env, person, message, reply, japanese) {
+  try {
+    const pages = await openPages(env, person);
+    const ranked = rankCandidates(message, pages.map(pg => ({ ...pg, body: pg.title, createdAt: pg.updated_at }))).slice(0, 2);
+    if (!ranked.length) return reply;
+    const chosen = await attachSources(env, ranked.map(r => r.item));
+    const lines = [];
+    for (const pg of chosen) {
+      if (!pg.sourceBody) continue;
+      const line = verifiedSourceLine(message, pg.sourceBody, japanese);
+      const span = line.replace(/^(出典|Source): \*\*|\*\*$/g, "");
+      if (line && span && !reply.includes(span)) lines.push(line);
+    }
+    return lines.length ? reply + "\n" + lines.join("\n") : reply;
+  } catch { return reply; }
+}
+
 async function upsertPages(env, person, postId, extraction, now) {
   const pages = await openPages(env, person);
   const touched = [];
@@ -310,14 +383,18 @@ async function upsertPages(env, person, postId, extraction, now) {
       ).bind(it.deadline || "", it.deadline || "", it.effortMinutes || 0, it.effortMinutes || 0,
         it.cycle || "", it.cycle || "", JSON.stringify(kw), JSON.stringify(pn), now, match.id).run();
       Object.assign(match, { keywords: kw, deadline: it.deadline || match.deadline });
-      touched.push(match);
+      // Related info links into the existing task page, even when the
+      // new info itself has no time set.
+      touched.push({ ...match, linked: true, untimed: isUntimed(match) && isUntimed(it) });
     } else {
       const ins = await env.DB.prepare(
         "INSERT INTO pages(person,title,status,deadline,effort_minutes,cycle,keywords,proper_nouns,created_at,updated_at) VALUES(?,?,'open',?,?,?,?,?,?,?)"
       ).bind(person, it.title, it.deadline || "", it.effortMinutes || 0, it.cycle || "",
         JSON.stringify(it.keywords), JSON.stringify(extraction.properNouns || []), now, now).run();
       const pg = { id: ins.meta.last_row_id, title: it.title, keywords: it.keywords, deadline: it.deadline || "", effort_minutes: it.effortMinutes || 0, cycle: it.cycle || "", proper_nouns: extraction.properNouns || [] };
-      pages.unshift(pg); touched.push(pg);
+      pages.unshift(pg);
+      // No time and no related existing task: separate untimed frame.
+      touched.push({ ...pg, linked: false, untimed: isUntimed(pg) });
     }
     await env.DB.prepare("INSERT OR IGNORE INTO page_posts(page_id,post_id,span) VALUES(?,?,?)")
       .bind(touched[touched.length - 1].id, postId, it.body || "").run();
@@ -418,7 +495,8 @@ async function brainChat(env, person, text) {
     // (keeping valid JSON) if the payload would exceed Brain limits.
     const pages = (await openPages(env, person)).map(pg => ({
       title: pg.title, deadline: pg.deadline, effort_minutes: pg.effort_minutes,
-      cycle: pg.cycle, keywords: pg.keywords.slice(0, 8) }));
+      cycle: pg.cycle, frame: isUntimed(pg) ? "untimed" : "timed",
+      keywords: pg.keywords.slice(0, 8) }));
     let posts = ((await env.DB.prepare(
       "SELECT body,created_at FROM posts WHERE person=? AND deleted_at IS NULL ORDER BY id DESC LIMIT 50"
     ).bind(person).all()).results || []).reverse()
@@ -584,7 +662,11 @@ async function handleText(env, ctx, person, chatId, rawText, sentAt = Date.now()
       if (!chat.store && (chat.reply || applied.length || failed.length)) {
         out.kind = chat.ops[0]?.op || "ask";
         await recordAsk(env, ctx, person, text);
-        return (chat.reply || applied.join("\n")) + failNote + await pendingNote();
+        let reply = (chat.reply || applied.join("\n")) + failNote;
+        // Separate source stage (code-located, verbatim-verified).
+        if (chat.reply && !chat.ops.length)
+          reply = await appendVerifiedSources(env, person, trimmed, reply, japanese);
+        return reply + await pendingNote();
       }
       // Pure dump (or dump + ops): store via the mechanical path below.
       kind = "dump";
@@ -776,7 +858,11 @@ async function handleText(env, ctx, person, chatId, rawText, sentAt = Date.now()
       "SELECT body FROM posts WHERE person=? AND deleted_at IS NULL ORDER BY id DESC LIMIT 50"
     ).bind(person).all()).results || [];
     const dup = recentBodies.some(r => r.body === text || r.body.startsWith(text + "\n[URL]"));
-    if (dup) { out.kind = "dump"; return "👀"; }
+    if (dup) {
+      out.kind = "dump";
+      return japanese ? `記録済み（重複のため再保存なし）: ${text.slice(0, 200)}`
+                      : `Already recorded (not stored again): ${text.slice(0, 200)}`;
+    }
     const urlNote = await fetchUrlNote(text);
     if (urlNote) text = text + urlNote;
     const postIns = await env.DB.prepare(
@@ -785,6 +871,12 @@ async function handleText(env, ctx, person, chatId, rawText, sentAt = Date.now()
     const postId = postIns.meta.last_row_id;
     await env.DB.prepare("INSERT INTO turns(person,kind,public_text,created_at,post_id) VALUES(?,?,?,?,?)")
       .bind(person, "dump", "📥", now, postId).run();
+    // Immediate recorded reply: as soon as the original is stored,
+    // before extraction/aggregation finishes.
+    if (out.onRecorded) {
+      out.immediateRecorded = true;
+      try { await out.onRecorded(japanese ? `記録した: ${text.slice(0, 500)}` : `Recorded: ${text.slice(0, 500)}`); } catch {}
+    }
     let extraction = null;
     if (env.BRAIN_ADDRESS && env.ACP_CLIENT_SEED) {
       for (let attempt = 0; attempt < 1 && !extraction; attempt++) {
@@ -816,7 +908,7 @@ async function handleText(env, ctx, person, chatId, rawText, sentAt = Date.now()
           extraction.researchMemo, extraction.sourceUrl, now).run();
       }
     }
-    await upsertPages(env, person, postId, extraction, now);
+    const touched = await upsertPages(env, person, postId, extraction, now);
     await env.DB.prepare("UPDATE posts SET aggregated_at=? WHERE id=?").bind(Date.now(), postId).run();
     if (extraction.publicText && extraction.publicText !== "📥") {
       await env.DB.prepare("UPDATE posts SET public_text=? WHERE id=?").bind(extraction.publicText, postId).run();
@@ -827,15 +919,25 @@ async function handleText(env, ctx, person, chatId, rawText, sentAt = Date.now()
       if (it.deadline && hl.includes(it.deadline)) hl = hl.replace(it.deadline, `**${it.deadline}**`);
     }
     if (chatReplyOverride) return chatReplyOverride;
-    const titles = extraction.items.map((it, i) => `${i + 1}. ${it.title}`).join("\n");
-    return `${japanese ? "受け取った" : "Got it"}:\n${titles}\n\n${hl}`;
+    const titles = touched.map((pg, i) => {
+      const frame = pg.linked
+        ? (japanese ? `（既存タスク「${pg.title}」に紐付け）` : ` (linked to existing task "${pg.title}")`)
+        : pg.untimed
+          ? (japanese ? "（時間未定・別枠）" : " (no time set, separate frame)")
+          : "";
+      return `${i + 1}. ${extraction.items[i]?.title || pg.title}${frame}`;
+    }).join("\n");
+    if (out.immediateRecorded)
+      return `${japanese ? "整理した" : "Filed"}:\n${titles}`;
+    return `${japanese ? "記録した" : "Recorded"}: ${text.slice(0, 500)}\n${japanese ? "整理した" : "Filed"}:\n${titles}`;
   }
   // ask
   const askNote = await pendingNote();
   const pages = await openPages(env, person);
   if ((intent?.intent === "what_now" || (!intent && /何をしたら|何すれば|what should i do/i.test(text))) && pages.length) {
     await recordAsk(env, ctx, person, text);
-    out.kind = "what_now"; return whatNowReply(pages, Date.now(), japanese) + askNote;
+    out.kind = "what_now";
+    return whatNowReply(await attachSources(env, pages), Date.now(), japanese) + askNote;
   }
   if (pages.length && intent?.intent !== "what_now" && (intent || !/何をしたら|何すれば|what should i do/i.test(rawText))) {
     const rankedPages = rankCandidates(text, pages.map(pg => ({ ...pg, body: pg.title, createdAt: pg.updated_at })));
@@ -847,7 +949,8 @@ async function handleText(env, ctx, person, chatId, rawText, sentAt = Date.now()
       ).bind(pg.id).first();
       const bits = [pg.deadline, pg.effort_minutes ? `約${pg.effort_minutes}分` : "", pg.cycle].filter(Boolean).join(" / ");
       let reply = `${pg.title}${bits ? ` (${bits})` : ""}`;
-      if (src?.body) reply += `\n${japanese ? "原文" : "Source"}: ${boldBestSpan(text, src.body)}`;
+      const srcLine = src?.body ? verifiedSourceLine(text, src.body, japanese) : "";
+      if (srcLine) reply += `\n${srcLine}`;
       return reply + askNote;
     }
   }
@@ -940,9 +1043,13 @@ export default {
    }
   },
 };
+
+const CHANGELOG=[["v1.2","2026-12-21","Feedback fixes, all of them: purpose lead and reaction legend (arabella); send state visible and public-mirror privacy note (duc-34); immediate Recorded reply, not eyes only, and verified sources on every answer (royxzyz8393); resolved dates shown so ordering is checkable, untimed info/Ideas in a separate frame linked to related tasks, Enter/Ctrl+Enter send-key choice with locale default (era). Source workflow split: code selects, locates and verbatim-verifies the span; the AI never quotes. No response for a while shows the full MEMORY first."],["v1.1","2026-12-19","Version-history page added; fine-grained v1.x updates recorded here as they ship."],["v1.0","2026-12-18","First shipped version: toss text in the thread, ask later in plain words, what-should-I-do-now ranking with source shown; URL toss and media placeholder intake."]];
+const CHANGELOG_PAGE="<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Tossbox version history</title><style>body{font-family:system-ui;max-width:760px;margin:2rem auto;padding:0 1rem;line-height:1.6}li{margin:.8rem 0}</style><h1>Tossbox — version history</h1><p>Fine-grained v1.x updates are recorded here as they ship.</p><ul>"+CHANGELOG.map(x=>"<li><b>"+x[0]+"</b> ("+x[1]+") — "+x[2]+"</li>").join("")+"</ul><p><a href='/'>Back</a></p>";
 async function handleFetch(request, env, ctx) {
     const url = new URL(request.url);
     ctx.waitUntil((async () => { await schema(env); await purgeOld(env); })());
+    if (url.pathname==="/changelog") return new Response(CHANGELOG_PAGE,{headers:{"content-type":"text/html; charset=utf-8"}});
     if (url.pathname === "/" && request.method === "GET")
       return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8" } });
     if (url.pathname === "/api/health") {
@@ -969,6 +1076,14 @@ async function handleFetch(request, env, ctx) {
         try { await env.DB.prepare("INSERT INTO meta(key,value) VALUES('last_brain_error',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(String(e?.stack || e).slice(0, 500)).run(); } catch {}
         return json({ reply: "Still catching up with earlier posts — ask again in a few seconds.", kind: "ask", intent: "error" });
       }
+    }
+    if (url.pathname === "/api/memory" && request.method === "POST") {
+      // Demo-only full MEMORY, shown when a reply takes too long.
+      const body = await request.json().catch(() => ({}));
+      const demoId = /^[a-zA-Z0-9-]{8,64}$/.test(body.demo_id || "") ? body.demo_id : "demo";
+      await schema(env);
+      const reply = await memoryFullFor(env, "demo_" + demoId, /[぀-ヿ㐀-鿿]/.test(String(body.text || "")));
+      return json({ reply, kind: "memory" });
     }
     if (url.pathname === "/admin/register" && request.method === "POST") {
       if (!env.ACP_CLIENT_SEED || !env.AGENTVERSE_API_KEY)
@@ -1034,7 +1149,8 @@ async function handleFetch(request, env, ctx) {
         ).bind(person, `[media: ${kinds}]`, "📥", now, now, now).run();
         await env.DB.prepare("INSERT INTO turns(person,kind,public_text,created_at,post_id) VALUES(?,?,?,?,?)")
           .bind(person, "dump", "📥", now, postIns.meta.last_row_id).run();
-        if (!seen) ctx.waitUntil(sendLinq(env, chatId, "👀"));
+        // Immediate recorded reply (content reading not implemented).
+        ctx.waitUntil(sendLinq(env, chatId, `Recorded: [media: ${kinds}] (content reading not implemented yet)`));
       }
       if (text && chatId) {
         const person = await hashPerson(env, handle);
@@ -1048,25 +1164,35 @@ async function handleFetch(request, env, ctx) {
           await reactLinq(env, messageId, "👀", "remove");
           await reactLinq(env, messageId, "🤔");
         }
-        const out = {};
-        let reply;
-        try { reply = await handleText(env, ctx, person, chatId, text, Date.now(), out); }
-        catch (e) { out.kind = "ask"; reply = "Still catching up — ask again in a few seconds."; }
-        const needsReply = out.kind && out.kind !== "dump";
-        if (!needsReply && maybeAsk && seen) {
-          await reactLinq(env, messageId, "🤔", "remove");
-          await reactLinq(env, messageId, "👀");
-        }
-        if (needsReply) {
+        const japanese = /[぀-ヿ㐀-鿿]/.test(text);
+        const out = {
+          // Immediate recorded reply the moment the original is stored.
+          onRecorded: async (msg) => { await sendLinq(env, chatId, msg); },
+        };
+        const task = (async () => {
+          let reply;
+          try { reply = await handleText(env, ctx, person, chatId, text, Date.now(), out); }
+          catch (e) { out.kind = "ask"; reply = japanese ? "処理が追いついていない。少し待って聞き直して。" : "Still catching up — ask again in a few seconds."; }
+          // Dump confirmations are sent too (what was recorded/filed),
+          // not 👀 only.
+          if (reply) await sendLinq(env, chatId, reply);
+          if (seen) {
+            await reactLinq(env, messageId, "🤔", "remove");
+            await reactLinq(env, messageId, out.kind === "dump" ? "✅" : "👀");
+          }
+        })();
+        // No response for 15s: present the full MEMORY, then the real
+        // reply still follows when processing finishes.
+        const raced = await Promise.race([
+          task.then(() => "done"),
+          new Promise((r) => setTimeout(() => r("timeout"), 15000)),
+        ]);
+        if (raced === "timeout") {
+          ctx.waitUntil(task);
           ctx.waitUntil((async () => {
-            await sendLinq(env, chatId, reply);
-            if (seen) { // back to 👀 once answered
-              await reactLinq(env, messageId, "🤔", "remove");
-              await reactLinq(env, messageId, "👀");
-            }
+            const head = japanese ? "返答に時間がかかっているので、MEMORY全文を先に出す:\n" : "Taking a while, so here is the full MEMORY first:\n";
+            await sendLinq(env, chatId, head + await memoryFullFor(env, person, japanese));
           })());
-        } else if (!seen) {
-          ctx.waitUntil(sendLinq(env, chatId, "👀"));
         }
       }
       return json({ ok: true });

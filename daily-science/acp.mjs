@@ -137,11 +137,11 @@ export async function signDigestHex(identity, digestBytes) {
 }
 export { sha256 as sha256Bytes };
 
-export async function buildChatEnvelope({ identity, target, session, text }) {
+export async function buildChatEnvelope({ identity, target, session, text, startSession }) {
   const payloadJson = JSON.stringify({
     timestamp: new Date().toISOString(),
     msg_id: crypto.randomUUID(),
-    content: [{ type: "text", text }],
+    content: startSession ? [{ type: "start-session" }] : [{ type: "text", text }],
   });
   const payload = btoa(String.fromCharCode(...enc.encode(payloadJson)));
   const digest = await sha256(
