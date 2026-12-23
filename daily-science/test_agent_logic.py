@@ -19,6 +19,7 @@ class FiveStage(unittest.TestCase):
                        "Testable hypothesis", "Watch out",
                        "Build: " + agent.BUILD_ID):
             self.assertIn(needed, reply)
+        self.assertIn("関連文献を調べる:", reply)
         self.assertNotIn("候補 1", reply)
         self.assertNotIn("候補 2", reply)
 
@@ -28,6 +29,7 @@ class FiveStage(unittest.TestCase):
                        "How to verify", "Decision rule", "Next 15 minutes",
                        "Watch out", "Related theories", "検証できる仮説", "注意", "```mermaid"):
             self.assertIn(needed, reply)
+        self.assertIn("Search related research:", reply)
         self.assertNotIn("candidate 1", reply)
 
     def test_stage1_rejects_invented_numbers(self):
@@ -617,7 +619,10 @@ class ProgressiveEmit(unittest.TestCase):
         async def fake_verify(theories):
             return theories, []
 
+        related_calls = []
+
         async def fake_related(q, g, kept, progress=None, japanese=False):
+            related_calls.append(q)
             await progress("related_searches", [("shape preference", "OpenAlex", True)])
             await progress("related_card_1", card)
             return {"searches": [("shape preference", "OpenAlex", True)],
@@ -644,6 +649,10 @@ class ProgressiveEmit(unittest.TestCase):
         try:
             reply = asyncio.run(agent.build_reply(
                 "ドーナツをよく食べる人は浮き輪も好きですか？", emit=emit))
+            initial_related_calls = list(related_calls)
+            related_reply = asyncio.run(agent.build_reply(
+                "関連文献を調べる: ドーナツをよく食べる人は浮き輪も好きですか？",
+                emit=emit))
         finally:
             for name, fn in saved.items():
                 setattr(agent, name, fn)
@@ -656,8 +665,14 @@ class ProgressiveEmit(unittest.TestCase):
         joined = "\n".join(partials)
         for needed in ("検証できる仮説", "因果グラフ", "```mermaid",
                        "文脈確認中", "Crossref文脈確認済み", "集めるデータ",
-                       "関連研究", "Shape preference study", "検証のしかた"):
+                       "関連研究", "関連文献を調べる:", "検証のしかた"):
             self.assertIn(needed, joined)
+        # First reply must not run literature collection; the
+        # explicit follow-up command runs it and returns cards.
+        self.assertEqual(initial_related_calls, [])
+        self.assertEqual(len(related_calls), 1)
+        self.assertIn("Shape preference study", related_reply)
+        self.assertNotIn("検証のしかた", related_reply)
         # Blocks appear incrementally: hypothesis before graph before
         # design; the design block is absent from early snapshots.
         first_hyp = next(i for i, x in enumerate(partials) if "検証できる仮説" in x)

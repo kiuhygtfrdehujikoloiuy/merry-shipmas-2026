@@ -5,8 +5,8 @@
 const ASK_PATTERNS = [
   /[?？]\s*$/,
   /(どこ|いつ|何時|だれ|誰|何|なに|いくら|どれ).*(だっけ|でした|ですか|だった|教えて|知りたい)/,
-  /(教えて|探して|見つけて|思い出して|出して|見せて|検索)/,
-  /\b(where|when|what|who|which|find|search|show me|remind me)\b/i,
+  /(教えて|探して|見つけて|思い出して|出して|見せて|検索|あったっけ|覚えてる|抱えて|残って|期限.*近い|近い.*期限)/,
+  /\b(where|when|what|who|which|find|search|show me|remind me|due soon|coming up|on my plate|did i|have i|anything about)\b/i,
 ];
 const SAVE_PREFIX = /^(save|memo|note|保存|メモ)[:：]\s*/i;
 const FIND_PREFIX = /^(find|search|探す|検索)[:：]\s*/i;
@@ -63,9 +63,19 @@ export function rankCandidates(query, items, limit = 5) {
 // Stage 3: verify the span is a verbatim substring before rendering.
 // The AI never writes or locates a quote; an unverified span is never
 // rendered as evidence.
+// Internal intake headers ("[from photo]", "[from photo sample:sticky]",
+// "[photo: ...]") and batch separators are bookkeeping, never evidence:
+// strip them before locating a span so they can never be quoted as a
+// source (observed live: "Source: **[from photo sample:sticky]**").
+export function stripInternalHeaders(body) {
+  return String(body || "").split("\n").filter((l) => {
+    const t = l.trim();
+    return t !== "---" && !/^\[from photo[^\]]*\]$/.test(t) && !/^\[photo:[^\]]*\]$/.test(t);
+  }).join("\n").trim();
+}
 export function locateSourceSpan(query, body) {
-  const text = String(body || "");
-  if (!text.trim()) return null;
+  const text = stripInternalHeaders(body);
+  if (!text) return null;
   const sentences = text.split(/(?<=[。！？.!?\n])/).map((s) => s.trim()).filter(Boolean);
   if (!sentences.length) return null;
   if (sentences.length === 1) return sentences[0];
@@ -78,18 +88,146 @@ export function locateSourceSpan(query, body) {
   }
   return best;
 }
+// Plain text, no markdown: the thread (iMessage/RCS) and the web demo
+// render bubbles as plain text, so "**span**" showed literally.
 export function verifiedSourceLine(query, body, japanese = true) {
   const span = locateSourceSpan(query, body);
-  if (!span || !String(body || "").includes(span)) return "";
-  return `${japanese ? "出典" : "Source"}: **${span}**`;
+  if (!span || !stripInternalHeaders(body).includes(span)) return "";
+  return `${japanese ? "出典" : "Source"}: ${span}`;
 }
-// Pick the sentence of the stored body that best matches the query and
-// bold it, so the thread reply shows *where* the answer sits.
+// Pick the sentence of the stored body that best matches the query.
+// Plain text (no ** markers; bubbles do not render markdown).
 export function boldBestSpan(query, body) {
-  const text = String(body || "");
-  const best = locateSourceSpan(query, text);
-  if (!best) return text;
-  return text.replace(best, `**${best}**`);
+  return stripInternalHeaders(body);
+}
+// Source selection across ALL originals linked to a page (v2.32).
+// A page aggregates several tosses (and one batch post holds several
+// photo sections), so "latest linked post" attached the wrong photo
+// and quoted the wrong note (Dinner task + sticky image). Here every
+// linked original/section is scored by title-keyword overlap with its
+// located span (body overlap as tiebreak); the best is the source, and
+// EVERY other distinct original scoring >=2 is shown too, oldest
+// first (bodies arrive newest first, so higher idx = older), so a
+// correction chain (meeting memo -> sticky-note move -> another
+// change) cites before and after, all of them, in order (v2.43).
+// Picks carry their index into `bodies` so callers can attach the
+// photo that belongs to the quoted section -- and only when
+// score >= 1, i.e. correspondence is actually established.
+// A source span is only ever a verbatim substring of the stored
+// original, located in code; it is never edited or rewritten.
+const SOURCE_STOP = new Set("next week today tomorrow yesterday min minutes hour hours the and for with".split(" "));
+const normSourceKw = (list) => new Set(list.map((k) => ({ tue: "tuesday", tues: "tuesday", wed: "wednesday", thu: "thursday", thur: "thursday", thurs: "thursday", fri: "friday", sat: "saturday", sun: "sunday", mon: "monday" }[k] || k)));
+function sourceSpanScore(title, span, text) {
+  const qk = [...normSourceKw(keywords(title || "", 24))].filter((k) => !SOURCE_STOP.has(k));
+  const spanKw = normSourceKw(keywords(span || "", 64));
+  const bodyKw = normSourceKw(keywords(text || "", 64));
+  return {
+    score: qk.filter((k) => spanKw.has(k)).length,
+    bodyScore: qk.filter((k) => bodyKw.has(k)).length,
+  };
+}
+export function selectSources(title, bodies) {
+  const scored = (bodies || []).map((body, idx) => {
+    const text = stripInternalHeaders(body);
+    if (!text) return null;
+    const span = locateSourceSpan(title, text);
+    if (!span) return null;
+    return { idx, span: span.trim(), ...sourceSpanScore(title, span, text) };
+  }).filter(Boolean);
+  if (!scored.length) return [];
+  // Mechanical verbatim verification: a span that is not an exact
+  // substring of its (header-stripped) original is never evidence.
+  const verified = scored.filter((s) => stripInternalHeaders(bodies[s.idx]).includes(s.span));
+  if (!verified.length) return [];
+  verified.sort((a, b) => b.score - a.score || b.bodyScore - a.bodyScore || a.idx - b.idx);
+  const best = verified[0];
+  const picks = [best];
+  for (const s of verified.slice(1)) {
+    if (s.score < 2) continue;
+    if (picks.some((p) => p.span === s.span || p.span.includes(s.span) || s.span.includes(p.span))) continue;
+    picks.push(s);
+  }
+  // Before -> after: oldest first. Bodies arrive newest first.
+  picks.sort((a, b) => b.idx - a.idx);
+  return picks;
+}
+// Source lines for a page/item carrying sourcePosts ([{body}, ...],
+// newest first) or a single sourceBody. Returns {lines, picks}.
+// Before/after, all of them (v2.43): a source is the stored original
+// brought as-is -- never edited. A correction is its own post (edit
+// op: pointing at the post it corrects; plain toss: aggregated onto
+// the same page), so every distinct post linked to the page cites
+// one verbatim span, oldest first: before, after, and a third or
+// later correction too. Live measurement showed keyword-score
+// thresholds dropping the before wording (short Japanese title =
+// score 1), so distinct linked posts are not score-gated beyond
+// sharing at least one title keyword (or being a correction-chain
+// link, whose wording may not repeat the title at all).
+// Sections of ONE batch post are different: they are separate
+// photos in a single toss, so within a post the v2.32 correspondence
+// scoring picks the section(s) that actually match (wrong-photo
+// guard), in section order. Every span is mechanically verified as
+// a verbatim substring of its stored original before rendering.
+export function pageSourceLines(pg, japanese = true) {
+  const entries = Array.isArray(pg?.sourcePosts) && pg.sourcePosts.length
+    ? pg.sourcePosts
+    : (pg?.sourceBody ? [{ body: pg.sourceBody }] : []);
+  const bodies = entries.map((p) => p?.body || "");
+  if (!bodies.length) return { lines: [], picks: [] };
+  const label = japanese ? "出典" : "Source";
+  const title = pg.title || "";
+  // Correction-chain links bypass the keyword gate.
+  const postIds = new Set(entries.map((p) => p?.postId).filter((x) => x != null));
+  const chainPostIds = new Set();
+  for (const p of entries) {
+    if (p?.correctsPostId != null && postIds.has(p.correctsPostId)) {
+      chainPostIds.add(p.postId);
+      chainPostIds.add(p.correctsPostId);
+    }
+  }
+  // Group sections by post; groups oldest first (post id ascending;
+  // entries without ids arrive newest first, so reverse appearance).
+  const groups = new Map();
+  entries.forEach((p, idx) => {
+    const key = p?.postId != null ? `post:${p.postId}` : `idx:${idx}`;
+    if (!groups.has(key)) groups.set(key, { postId: p?.postId ?? null, idxs: [] });
+    groups.get(key).idxs.push(idx);
+  });
+  const groupList = [...groups.values()].sort((a, b) =>
+    (a.postId != null && b.postId != null)
+      ? a.postId - b.postId
+      : Math.max(...b.idxs) - Math.max(...a.idxs));
+  const picks = [];
+  for (const g of groupList) {
+    const inChain = g.postId != null && chainPostIds.has(g.postId);
+    if (g.idxs.length === 1) {
+      const idx = g.idxs[0];
+      const text = stripInternalHeaders(bodies[idx]);
+      const span = locateSourceSpan(title, text);
+      if (!span || !text.includes(span.trim())) continue;
+      const { score, bodyScore } = sourceSpanScore(title, span, text);
+      if (groupList.length > 1 && score < 1 && bodyScore < 1 && !inChain) continue;
+      picks.push({ idx, span: span.trim(), score: inChain ? Math.max(score, 1) : score, bodyScore });
+    } else {
+      const local = selectSources(title, g.idxs.map((idx) => bodies[idx]));
+      if (!local.length) continue;
+      if (groupList.length > 1 && local[0].score < 1 && !inChain
+          && !local.some((p) => p.score >= 1)) continue;
+      // Section order within the batch post, not newest-first.
+      local.sort((a, b) => a.idx - b.idx);
+      for (const p of local) picks.push({ ...p, idx: g.idxs[p.idx] });
+    }
+  }
+  // Exact-duplicate wording renders once; distinct before/after
+  // wordings all render, one per line.
+  const seenSpans = new Set();
+  const deduped = picks.filter((p) => {
+    if (seenSpans.has(p.span)) return false;
+    seenSpans.add(p.span);
+    return true;
+  });
+  const lines = deduped.map((p) => `${label}: ${p.span}`);
+  return { lines, picks: deduped };
 }
 // Untimed info lives in its own frame: no deadline and no cycle.
 // (Effort alone does not make it a timed task.) When a later update
@@ -173,6 +311,110 @@ export function buildPublicText(body, properNouns) {
   return maskMechanical(out).slice(0, 280);
 }
 
+// --- Date grounding (v2.46) ---
+// An item's when/deadline must be grounded in THAT item's own span.
+// Observed live: a notebook photo's dinner date (OCR-misread
+// "12/23" -> "12/3") rode into the aggregated "Buy milk and eggs"
+// task as "Next week, December 3", because extraction borrowed the
+// date from a different item in the same note and aggregation then
+// overwrote the existing page's deadline with it. Code disposes:
+// an explicit calendar date / weekday / relative-day word in
+// when/deadline that does not appear (in any equivalent form) in
+// the item's span is stripped; a date whose only occurrence in the
+// span sits in a segment belonging to a DIFFERENT extracted item
+// (shares that item's title words, none of this item's) is stripped
+// too. Relative words the span does contain ("tomorrow noon",
+// "next week") pass unchanged.
+const MONTH_NAMES = { january:1, february:2, march:3, april:4, may:5, june:6,
+  july:7, august:8, september:9, october:10, november:11, december:12,
+  jan:1, feb:2, mar:3, apr:4, jun:6, jul:7, aug:8, sep:9, sept:9, oct:10, nov:11, dec:12 };
+const WEEKDAY_NAMES = { sunday:"sunday", sun:"sunday", monday:"monday", mon:"monday",
+  tuesday:"tuesday", tue:"tuesday", tues:"tuesday", wednesday:"wednesday", wed:"wednesday",
+  thursday:"thursday", thu:"thursday", thur:"thursday", thurs:"thursday",
+  friday:"friday", fri:"friday", saturday:"saturday", sat:"saturday" };
+export function explicitDates(text) {
+  const t = String(text || "");
+  const out = new Set();
+  for (const m of t.matchAll(/\b20\d\d[-/](\d{1,2})[-/](\d{1,2})\b/g)) out.add(`${+m[1]}-${+m[2]}`);
+  for (const m of t.matchAll(/\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b/gi))
+    out.add(`${MONTH_NAMES[m[1].toLowerCase()]}-${+m[2]}`);
+  for (const m of t.matchAll(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\b/gi))
+    out.add(`${MONTH_NAMES[m[2].toLowerCase()]}-${+m[1]}`);
+  for (const m of t.matchAll(/(?<![\d:])(\d{1,2})\/(\d{1,2})(?![\d:])/g)) {
+    if (+m[1] >= 1 && +m[1] <= 12 && +m[2] >= 1 && +m[2] <= 31) out.add(`${+m[1]}-${+m[2]}`);
+  }
+  for (const m of t.matchAll(/(\d{1,2})月(\d{1,2})日/g)) out.add(`${+m[1]}-${+m[2]}`);
+  return out;
+}
+function weekdaySet(text) {
+  const out = new Set();
+  for (const w of String(text || "").toLowerCase().match(/[a-z]+/g) || [])
+    if (WEEKDAY_NAMES[w]) out.add(WEEKDAY_NAMES[w]);
+  const wd = { "日":"sunday", "月":"monday", "火":"tuesday", "水":"wednesday", "木":"thursday", "金":"friday", "土":"saturday" };
+  for (const m of String(text || "").matchAll(/([日月火水木金土])曜/g)) out.add(wd[m[1]]);
+  return out;
+}
+const RELATIVE_WORDS = [
+  [/\btomorrow\b/i, /\btomorrow\b|明日/i], [/\btoday\b/i, /\btoday\b|今日/i],
+  [/\bnext week\b/i, /\bnext week\b|来週/i], [/\bthis week\b/i, /\bthis week\b|今週/i],
+  [/明日/, /明日|\btomorrow\b/i], [/今日/, /今日|\btoday\b/i],
+  [/来週/, /来週|\bnext week\b/i], [/今週/, /今週|\bthis week\b/i],
+];
+function stripDatePhrases(value, badDates) {
+  let v = String(value || "");
+  const bad = (mo, d) => badDates.has(`${+mo}-${+d}`);
+  v = v.replace(/\b20\d\d[-/](\d{1,2})[-/](\d{1,2})\b/g, (m, mo, d) => bad(mo, d) ? "" : m);
+  v = v.replace(/\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b/gi,
+    (m, mon, d) => bad(MONTH_NAMES[mon.toLowerCase()], d) ? "" : m);
+  v = v.replace(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\b/gi,
+    (m, d, mon) => bad(MONTH_NAMES[mon.toLowerCase()], d) ? "" : m);
+  v = v.replace(/(?<![\d:])(\d{1,2})\/(\d{1,2})(?![\d:])/g, (m, mo, d) => bad(mo, d) ? "" : m);
+  v = v.replace(/(\d{1,2})月(\d{1,2})日/g, (m, mo, d) => bad(mo, d) ? "" : m);
+  return v.replace(/\s*[,/・]\s*(?=$|[,/・])/g, "").replace(/^[\s,/・]+|[\s,/・]+$/g, "")
+    .replace(/\s{2,}/g, " ").trim();
+}
+// Ground one when/deadline string against its item span. otherTitles
+// (titles of sibling items from the same extraction) let code tell
+// "date segment belongs to another item" from "date line is metadata
+// for the whole note" (the latter matches no item and is kept).
+export function groundDateText(value, span, title = "", otherTitles = []) {
+  let v = String(value || "").trim();
+  if (!v) return "";
+  const spanText = stripInternalHeaders(span);
+  const spanDates = explicitDates(spanText);
+  const bad = new Set();
+  for (const d of explicitDates(v)) {
+    if (!spanDates.has(d)) { bad.add(d); continue; }
+    if (otherTitles.length) {
+      const ownKw = new Set(keywords(title, 16).filter((k) => k.length >= 3));
+      const otherKw = otherTitles.map((t) => new Set(keywords(t, 16).filter((k) => k.length >= 3)));
+      const segments = spanText.split(/\n|(?<=[。！？.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+      const dated = segments.filter((s) => explicitDates(s).has(d));
+      if (dated.length && dated.every((s) => {
+        const sk = new Set(keywords(s, 32));
+        const own = [...ownKw].filter((k) => sk.has(k)).length;
+        const other = Math.max(0, ...otherKw.map((set) => [...set].filter((k) => sk.has(k)).length));
+        return own === 0 && other > 0;
+      })) bad.add(d);
+    }
+  }
+  if (bad.size) v = stripDatePhrases(v, bad);
+  const spanWd = weekdaySet(spanText);
+  for (const w of weekdaySet(v)) {
+    if (!spanWd.has(w))
+      v = v.replace(new RegExp(`\\b${w}\\b|\\b${w.slice(0, 3)}(?:s|rs)?\\b`, "gi"), "")
+        .replace(/\s{2,}/g, " ").replace(/^[\s,/・]+|[\s,/・]+$/g, "").trim();
+  }
+  for (const [inValue, inSpan] of RELATIVE_WORDS) {
+    if (inValue.test(v) && !inSpan.test(spanText))
+      v = v.replace(inValue, "").replace(/\s{2,}/g, " ")
+        .replace(/^[\s,/・]+|[\s,/・]+$/g, "").trim();
+  }
+  // A leftover bare time with no day anchor is still usable ("3pm"
+  // from the sticky note); a leftover separator-only string is not.
+  return /[a-z0-9぀-ヿ㐀-鿿]/i.test(v) ? v : "";
+}
+
 export function parseExtraction(replyText, body) {
   const fallbackItem = { cycle: "", title: String(body || "").length > 40 ? String(body).slice(0, 40) + "…" : String(body || ""), keywords: keywords(body), when: "", where: "", deadline: "", effortMinutes: 0, body: String(body || "") };
   const fallback = { ...fallbackItem, items: [fallbackItem], publicText: buildPublicText(body, []) || "📥", properNouns: [], researchMemo: "", sourceUrl: "" };
@@ -192,7 +434,34 @@ export function parseExtraction(replyText, body) {
         body: String(o.span || o.body || body).slice(0, 2000),
       };
     };
-    let items = Array.isArray(parsed.items) && parsed.items.length ? parsed.items.slice(0, 10).map(norm) : [norm(parsed)];
+    let items = Array.isArray(parsed.items) && parsed.items.length ? parsed.items.slice(0, 24).map(norm) : [norm(parsed)];
+    // Grounding (v2.33): an item whose span is not a substring of the
+    // note was invented by the model (observed: unrelated tasks like
+    // "toss me a note" riding along). Drop it; the original is still
+    // stored, so nothing the user tossed is lost. Whitespace/case
+    // differences in the copied span are tolerated.
+    const normWs = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+    const bodyNorm = normWs(body);
+    items = items.filter((it) => {
+      const span = normWs(it.body);
+      if (!span || span === bodyNorm || bodyNorm.includes(span)) return true;
+      // Span paraphrased rather than copied: keep only if the title
+      // itself is grounded in the note's words.
+      const bodyKw = new Set(keywords(body, 64));
+      return keywords(it.title, 12).some((k) => k.length >= 3 && bodyKw.has(k));
+    });
+    // Date grounding (v2.46): when/deadline must come from the
+    // item's own span, never borrowed from a sibling item/section.
+    items = items.map((it, i) => {
+      const others = items.filter((_, j) => j !== i).map((o) => o.title);
+      return { ...it,
+        when: groundDateText(it.when, it.body, it.title, others),
+        deadline: groundDateText(it.deadline, it.body, it.title, others) };
+    });
+    if (!items.length) {
+      return { ...fallbackItem, items: [], publicText: buildPublicText(body, parsed.proper_nouns) || fallback.publicText,
+        properNouns: validateProperNouns(body, parsed.proper_nouns), researchMemo: "", sourceUrl: "" };
+    }
     // Deterministic split fallback (hosted brain may predate items[]):
     // multiple sentences each carrying a deadline cue -> one item each.
     if (items.length === 1) {
@@ -263,6 +532,8 @@ export function parseDeadline(text, nowMs) {
     return base + add * 86400e3 + 14 * 3600e3 + 59 * 60e3 - 9 * 3600e3 + 9 * 3600e3;
   }
   const timeOf = () => {
+    if (/\bnoon\b|正午/i.test(t)) return { h: 12, min: 0 };
+    if (/\bmidnight\b/i.test(t)) return { h: 0, min: 0 };
     const tm = t.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i) || t.match(/(\d{1,2}):(\d{2})/);
     if (!tm) return null;
     let h = +tm[1]; const min = +(tm[2] || 0);
@@ -321,18 +592,16 @@ export function whatNowReply(items, nowMs, japanese = true) {
       const resolved = s.dl ? new Date(s.dl + 9 * 3600e3).toISOString().slice(0, 16).replace("T", " ") : "";
       const when = resolved && !dl.includes(resolved.slice(0, 10)) ? `${dl} → ${resolved}` : (dl || resolved);
       lines.push(`${i + 1}. ${s.item.title || s.item.body.slice(0, 40)}${when ? ` (${when})` : ""}${s.effort ? (japanese ? ` 約${s.effort}分` : ` ~${s.effort} min`) : ""}`);
-      const src = s.item.sourceBody ? verifiedSourceLine(s.item.title || "", s.item.sourceBody, japanese) : "";
-      if (src) lines.push(`   ${src}`);
+      for (const src of pageSourceLines(s.item, japanese).lines) lines.push(`   ${src}`);
     });
   }
   if (untimed.length) {
     lines.push(japanese ? "時間未定（別枠）:" : "No time set (separate frame):");
     untimed.slice(0, 5).forEach((it) => {
       lines.push(`- ${it.title || String(it.body).slice(0, 40)}`);
-      const src = it.sourceBody ? verifiedSourceLine(it.title || "", it.sourceBody, japanese) : "";
-      if (src) lines.push(`   ${src}`);
+      for (const src of pageSourceLines(it, japanese).lines) lines.push(`   ${src}`);
     });
-    if (untimed.length > 5) lines.push(japanese ? `…ほか${untimed.length - 5}件（MEMORYで全文）` : `…and ${untimed.length - 5} more (ask MEMORY for all)`);
+    if (untimed.length > 5) lines.push(japanese ? `…ほか${untimed.length - 5}件（「全部見せて」で全文）` : `…and ${untimed.length - 5} more (ask \"show me everything\" for all)`);
   }
   return lines.join("\n");
 }
@@ -391,11 +660,63 @@ export function memoryFullReply(pages, japanese = true) {
     lines.push(label);
     list.forEach((pg, i) => {
       lines.push(pageLine(pg, i, japanese));
-      const src = pg.sourceBody ? verifiedSourceLine(pg.title || "", pg.sourceBody, japanese) : "";
-      if (src) lines.push(`   ${src}`);
+      for (const src of pageSourceLines(pg, japanese).lines) lines.push(`   ${src}`);
     });
   };
   section(japanese ? "時間のあるもの:" : "Timed:", timed);
   section(japanese ? "時間未定（別枠）:" : "No time set (separate frame):", untimed);
   return lines.join("\n");
+}
+
+// List as one message per task (v2.8; caller selects the pages --
+// since v2.33 the debounced list passes only pages added/updated by
+// the latest toss batch, what-now/MEMORY pass all open pages): timed
+// tasks first in
+// do-now order (deadline proximity vs effort), then untimed info,
+// each labelled inline since there is no frame header message.
+// Returns [{page_id, text}] so callers can map a 👍 reaction on a
+// list message back to the task it completes.
+export function listMessages(pages, nowMs, japanese = true) {
+  // No duplicates (v2.33): same page twice, or two pages with the
+  // same normalized title+deadline, render once.
+  const seenIds = new Set(), seenKeys = new Set();
+  const usable = pages.filter((pg) => {
+    if (!pg.title) return false;
+    if (pg.id != null && seenIds.has(pg.id)) return false;
+    const key = String(pg.title).toLowerCase().replace(/[^a-z0-9\u3040-\u30ff\u3400-\u9fff]+/g, " ").trim()
+      + "|" + String(pg.deadline || pg.when_text || "").toLowerCase().trim();
+    if (seenKeys.has(key)) return false;
+    if (pg.id != null) seenIds.add(pg.id);
+    seenKeys.add(key);
+    return true;
+  });
+  const timed = usable.filter((pg) => !isUntimed(pg))
+    .map((pg) => {
+      const dl = parseDeadline(pg.deadline || pg.when_text || pg.when || "", nowMs);
+      const effort = pg.effort_minutes || pg.effortMinutes || 30;
+      const hoursLeft = dl ? Math.max(1, (dl - nowMs) / 3600e3) : 24 * 30;
+      return { pg, dl, effort, score: effort / hoursLeft };
+    })
+    .sort((a, b) => b.score - a.score);
+  const untimed = usable.filter((pg) => isUntimed(pg));
+  const out = [];
+  let n = 0;
+  for (const s of timed) {
+    n++;
+    const dl = s.pg.deadline || s.pg.when_text || s.pg.cycle || "";
+    const resolved = s.dl ? new Date(s.dl + 9 * 3600e3).toISOString().slice(0, 16).replace("T", " ") : "";
+    const when = resolved && !dl.includes(resolved.slice(0, 10)) ? `${dl} → ${resolved}` : (dl || resolved);
+    let text = `${n}. ${s.pg.title}${when ? ` (${when})` : ""}${s.effort ? (japanese ? ` 約${s.effort}分` : ` ~${s.effort} min`) : ""}`;
+    const src = pageSourceLines(s.pg, japanese);
+    for (const line of src.lines) text += `\n${line}`;
+    out.push({ page_id: s.pg.id ?? null, text, source_picks: src.picks });
+  }
+  for (const pg of untimed) {
+    n++;
+    let text = `${n}. ${pg.title}${japanese ? "（時間未定・別枠）" : " (no time set, separate frame)"}`;
+    const src = pageSourceLines(pg, japanese);
+    for (const line of src.lines) text += `\n${line}`;
+    out.push({ page_id: pg.id ?? null, text, source_picks: src.picks });
+  }
+  return out;
 }

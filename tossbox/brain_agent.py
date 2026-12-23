@@ -8,6 +8,7 @@ The Linq Worker sends one ACP ChatMessage per job, prefixed:
   INTENT\n<user text>               -> JSON {intent, target}
   CHAT\n<JSON {message, now, pages, posts}>
                                      -> JSON {reply, ops, store}
+  CHECK\n<JSON {now, pages, posts}>   -> JSON {checks:[question,...]}
 Replies are JSON only. One asi1-mini call max, deterministic fallback,
 immediate ChatAcknowledgement. No secrets in this file: Agentverse
 injects ASI1_API_KEY / ASI1_BASE_URL into Hosted Agents.
@@ -40,6 +41,7 @@ except Exception:  # Local logic tests do not require uAgents.
     EndSessionContent = StartSessionContent = TextContent = None
     chat_protocol_spec = None
 
+WORKER_DIRECT_URL = "https://tossbox-merryshipmas2026.c8ev9.workers.dev/acp/direct"
 MAX_INPUT_CHARS = 4000
 OVERALL_TIMEOUT_SECONDS = 12.0
 LLM_TIMEOUT_SECONDS = 8.0
@@ -81,7 +83,7 @@ def fallback_pick(question: str, candidates: list[dict]) -> dict:
     return {"id": top.get("id"), "span": clean(str(top.get("body") or ""), 200)}
 
 
-def call_llm_once(prompt: str) -> dict | None:
+def call_llm_once(prompt: str, max_tokens: int = 700, timeout: float = LLM_TIMEOUT_SECONDS) -> dict | None:
     api_key = os.getenv("ASI1_API_KEY", "").strip()
     base_url = os.getenv("ASI1_BASE_URL", "").strip().rstrip("/")
     if not api_key or not base_url:
@@ -92,7 +94,7 @@ def call_llm_once(prompt: str) -> dict | None:
             {"role": "system", "content": "Return valid JSON only. No prose."},
             {"role": "user", "content": prompt},
         ],
-        "max_tokens": 700,
+        "max_tokens": max_tokens,
         "temperature": 0.2,
     }).encode("utf-8")
     request = urllib.request.Request(
@@ -102,7 +104,7 @@ def call_llm_once(prompt: str) -> dict | None:
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "User-Agent": "TossboxBrain/0.1"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=LLM_TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "ignore")[:300]
@@ -117,12 +119,22 @@ def handle_extract(body: str) -> dict:
     prompt = (
         "Extract index data from this dumped note. A note may contain MULTIPLE "
         "separate contents (tasks, events, facts); split them into separate items, "
+        "Sections headed [from photo] are separate photos tossed together; extract "
+        "from every section. "
         "one per distinct content, never merge different deadlines. JSON keys: "
         "items (array; each item: title (short, same language as note), keywords "
         "(up to 8 strings), when (date/time natural form like 'December 20 at 3pm' "
         "or '12月20日15時', empty if none), where (place/address, empty if none), "
         "deadline (natural form, empty if none), effort_minutes (integer estimate, "
-        "0 if unknown), cycle (recurrence like daily/weekly/毎週, empty if none), span (exact substring of the note for this item)), "
+        "0 if unknown), cycle (recurrence like daily/weekly/毎週, empty if none), "
+        "span (the SMALLEST exact substring of the note that contains ONLY this "
+        "item -- never the whole note when it holds several items)), "
+        "Each item's when/deadline must come only from that item's own span: "
+        "never borrow a date or time from another item, section or heading "
+        "that belongs to different content (a dinner date at the top of a "
+        "note is not the shopping item's deadline); if this item's span "
+        "carries no date, leave when/deadline empty even if other items "
+        "have dates. "
         "proper_nouns (array of {text, emoji}: ONLY proper nouns - names of "
         "people, organizations, specific places, product/document titles - "
         "each with its exact text copied from the note and a fitting emoji; "
@@ -137,7 +149,8 @@ def handle_extract(body: str) -> dict:
     )
     err = ""
     try:
-        parsed = call_llm_once(prompt)
+        parsed = call_llm_once(prompt, 1600 if len(body) > 4000 else 700,
+                               timeout=14.0 if len(body) > 4000 else LLM_TIMEOUT_SECONDS)
     except Exception as e:
         parsed = None
         err = type(e).__name__ + ": " + str(e)[:200]
@@ -155,7 +168,7 @@ def handle_extract(body: str) -> dict:
         frag = source_url + "#:~:text=" + urlquote(quote)
     raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) and parsed["items"] else [parsed]
     items = []
-    for o in raw_items[:10]:
+    for o in raw_items[:24]:
         if not isinstance(o, dict):
             continue
         items.append({
@@ -250,7 +263,7 @@ def handle_intent(body: str) -> dict:
             "value": clean(str(parsed.get("value") or ""), 500)}
 
 
-CHAT_OPS = ("done", "delete", "archive", "undo", "edit", "merge", "split", "remind")
+CHAT_OPS = ("done", "delete", "delete_all", "archive", "undo", "edit", "merge", "split", "remind", "postpone")
 
 
 def handle_chat(payload_text: str) -> dict:
@@ -273,29 +286,69 @@ def handle_chat(payload_text: str) -> dict:
         "The database context below (open pages = aggregated topics with "
         "deadline/effort/cycle; recent posts = originals, the source of "
         "truth) is all you know; never invent facts not in it. "
-        "Respond with JSON keys: reply (string), ops (array), store (bool).\n"
-        "Rules:\n"
-        "- Pure new information to save (note, task, update): reply empty, "
-        "ops empty, store true. The system stores and aggregates it; the "
-        "user only gets a seen reaction.\n"
-        "- Question, list request ('what have I got on my plate?'), or "
-        "'what should I do now?': answer in reply from the context, same "
-        "language as the user, ordered by deadline/effort for priorities. "
-        "Do NOT quote sources yourself: a separate system stage locates "
-        "and verifies the exact original span and attaches it. "
-        "ops empty, store false. If nothing matches, say so plainly.\n"
-        "- State change the user reports or requests (finished, delete, "
-        "archive, undo, edit/correct, merge two topics, split a topic, "
-        "remind): ops = [{op: one of done|delete|archive|undo|edit|merge|"
-        "split|remind, target: topic/post named as in context, value: for "
-        "edit the corrected text, for merge the second topic, for remind "
-        "when; otherwise empty}]. reply = short confirmation. store false, "
-        "unless the message ALSO contains new information to save, then "
-        "store true.\n"
-        "- Never claim an op is done in reply beyond confirming the request; "
-        "the system validates and applies ops mechanically.\n"
-        "- When unsure between saving and answering, save (store true, "
-        "reply empty).\n\nContext:\n" + context + "\n\nMessage:\n" + message
+        "Respond with JSON keys: category (string), reply (string), "
+        "ops (array), store (bool), clarify (bool).\n"
+        "FIRST classify the message into exactly one category:\n"
+        "- question: the user asks something (recall, search, list, "
+        "priorities, in any natural phrasing). Answer in reply from "
+        "the context, ops empty, store false, clarify false. Do NOT "
+        "quote sources yourself: a separate system stage locates and "
+        "verifies the exact original span and attaches it. If nothing "
+        "matches, say so plainly. Never store a question as a task.\n"
+        "- command: the user instructs an action on saved items or "
+        "reports a state change (done/delete/delete-all/archive/undo/"
+        "edit/postpone/merge/split/remind), in ANY natural phrasing "
+        "and either language, no fixed commands. You MUST emit the "
+        "op(s); replying conversationally or searching/listing the "
+        "items instead of acting is a failure. E.g. 'clear all item "
+        "in your memory' / '全部削除' / 'メモリを空にして' -> category "
+        "command, ops=[{op: delete_all, target: '', value: ''}], "
+        "store false. '牛乳買ったよ' / 'I bought the milk' -> done "
+        "with target copied EXACTLY from the matching open page "
+        "title. '歯医者のメモいらない' / 'drop the dentist note' -> "
+        "delete. 'やっぱ戻して' / 'bring that back' -> undo. "
+        "'会議を来週に回して' / 'push the meeting to next week' -> "
+        "postpone, value = the new when copied from the message. "
+        "'会議は2時じゃなくて4時' / 'actually the meeting is at 4, "
+        "not 2' -> edit. reply = short confirmation. store false, "
+        "unless the message ALSO contains new information to save.\n"
+        "- idea: new information to save with no fixed date/time "
+        "(note, task, thought, update). reply empty, ops empty, "
+        "store true, clarify false. The system stores and aggregates "
+        "it; the user only gets a seen reaction.\n"
+        "- schedule: new information to save that carries a date "
+        "and/or time (appointment, meeting, deadline, event: '明日15時"
+        "に歯医者', 'meeting Tue 3pm Room B'). reply empty, ops empty, "
+        "store true, clarify false. The system stores it and "
+        "aggregates it with its date/time; do not answer it as a "
+        "question and do not treat it as a command.\n"
+        "- ambiguous: you genuinely cannot tell whether it is a "
+        "question, a command, an idea or a schedule (e.g. a fragment "
+        "that could be asking about, acting on, or saving the same "
+        "thing). Then category ambiguous, clarify true, ops empty, "
+        "store false, and reply = ONE short question asking which it "
+        "is, naming the options in the user's language (e.g. JA: "
+        "'これは質問・命令・アイデア・予定のどれですか？'; EN: 'Is "
+        "that a question, a command, an idea, or a schedule?'). Do "
+        "not guess, do not search, do not store. Clear cases are NOT "
+        "ambiguous: a plain note/task/appointment is idea/schedule "
+        "even when short.\n"
+        "Language: reply ALWAYS in the language the user wrote in "
+        "(Japanese message -> Japanese reply, English -> English, "
+        "other languages likewise), including confirmations and "
+        "clarification questions.\n"
+        "Ops format: [{op: one of done|delete|delete_all|archive|"
+        "undo|edit|merge|split|remind|postpone, target: topic/post "
+        "named as in context (empty for delete_all/undo), value: for "
+        "edit the corrected text, for merge the second topic, for "
+        "remind/postpone when; otherwise empty}].\n"
+        "- Never claim an op is done in reply beyond confirming the "
+        "request; the system validates and applies ops mechanically. "
+        "A completion/state-change report MUST carry its op: replying "
+        "'noted, marked as done' with ops empty leaves the task open, "
+        "which is a failure. For done/delete/archive/postpone/edit, "
+        "target must be the exact title of an open page in the "
+        "context, copied verbatim.\n\nContext:\n" + context + "\n\nMessage:\n" + message
     )
     try:
         parsed = call_llm_once(prompt)
@@ -309,8 +362,84 @@ def handle_chat(payload_text: str) -> dict:
             ops.append({"op": o["op"],
                         "target": clean(str(o.get("target") or ""), 120),
                         "value": clean(str(o.get("value") or ""), 500)})
-    return {"reply": clean(str(parsed.get("reply") or ""), 1500),
-            "ops": ops, "store": bool(parsed.get("store"))}
+    category = str(parsed.get("category") or "").strip().lower()
+    if category not in ("question", "command", "idea", "schedule", "ambiguous"):
+        category = "ambiguous" if parsed.get("clarify") else ""
+    return {"category": category,
+            "reply": clean(str(parsed.get("reply") or ""), 1500),
+            "ops": ops, "store": bool(parsed.get("store")),
+            "clarify": bool(parsed.get("clarify")) or category == "ambiguous"}
+
+
+def handle_check(payload_text: str) -> dict:
+    """Consistency check over the Brain's own context only.
+
+    Judges solely from what this user tossed (open pages + original
+    posts + now); never from developer/outside experience. Returns
+    short confirmation questions for things that look off inside that
+    context: a booking deadline after the appointment itself, an item
+    already bought still on the buy list, a change that contradicts
+    the earlier time/place, an expired deadline still open, duplicates.
+    Empty list when nothing looks off -- silence is the normal case.
+    """
+    try:
+        payload = json.loads(payload_text)
+    except Exception:
+        return {"checks": []}
+    pages = payload.get("pages") if isinstance(payload.get("pages"), list) else []
+    posts = payload.get("posts") if isinstance(payload.get("posts"), list) else []
+    if not pages and not posts:
+        return {"checks": []}
+    context = json.dumps(
+        {"now": payload.get("now") or "", "open_pages": pages,
+         "recent_posts": posts},
+        ensure_ascii=False)[:8500]
+    prompt = (
+        "You are Tossbox, a note-keeping assistant. Below is everything "
+        "this user has tossed in: open pages (aggregated tasks with "
+        "deadline/effort/cycle) and recent posts (originals, the source "
+        "of truth), plus the current time. Judge ONLY from this context "
+        "-- never from outside knowledge or general experience.\n"
+        "Look for things that look off WITHIN this context, e.g.: a "
+        "deadline to book/prepare something that falls AFTER the event "
+        "itself; an item the posts say was already bought/done still "
+        "sitting on an open buy/task list; a later change that "
+        "contradicts an earlier time or place without resolving it; an "
+        "open task whose deadline has already passed; two open pages "
+        "that are the same thing twice.\n"
+        "A problem counts ONLY when both sides are about the SAME "
+        "task/event/item and following both is impossible, so the user "
+        "must choose. These are NOT problems, never flag them: two "
+        "different things that merely share a day, date, weekday or "
+        "word (a shop's Tuesday special and a Tuesday meeting are "
+        "unrelated); a later post that updates/moves/corrects an "
+        "earlier time, place or deadline -- the later wording "
+        "supersedes the earlier one and resolves it, so never ask "
+        "which of the two to use; a sale/event date that simply "
+        "coincides with another task's date; anything you would have "
+        "to connect by inference rather than by the posts naming the "
+        "same thing.\n"
+        "For each real problem, write ONE short confirmation question "
+        "to the user, in the user's language, naming both sides of the "
+        "conflict as they appear in the context (e.g. 'The dentist is "
+        "Thu 10am, but booking it is due Friday 3pm -- is that right?'). "
+        "At most 3 questions. Before returning, re-read each question "
+        "against the context and DROP it if the context already "
+        "resolves it or the two sides are different things. When in "
+        "doubt, return an empty list: a missed check is far better "
+        "than a false alarm, and silence is the normal case. Do not "
+        "invent problems and do not nitpick wording.\n"
+        "JSON keys: checks (array of question strings).\n\nContext:\n"
+        + context
+    )
+    try:
+        parsed = call_llm_once(prompt)
+    except Exception:
+        parsed = None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("checks"), list):
+        return {"checks": []}
+    checks = [clean(str(c), 300) for c in parsed["checks"] if str(c).strip()][:3]
+    return {"checks": checks}
 
 
 def handle_pick(question: str, candidates: list[dict]) -> dict:
@@ -338,13 +467,46 @@ def handle_pick(question: str, candidates: list[dict]) -> dict:
     return {"id": parsed["id"], "span": clean(str(parsed.get("span") or ""), 300)}
 
 
+SECTION_SEP = "\n===SECTION===\n"
+
+
+def handle_extract_batch(body: str) -> dict:
+    """Several photo transcripts in ONE job, extracted in parallel.
+
+    Separate ACP messages appear to be delivered/processed serially by
+    the hosted runtime (measured ~3.6s stacking per EXTRACT), so the
+    Worker now sends one EXTRACT_BATCH job and the per-section LLM
+    calls run concurrently here (Daily Science measured 7 parallel
+    asi1-mini calls through the injected key). Each section keeps its
+    own extraction -- no fusion across photos. A section that fails
+    falls back deterministically, exactly like single EXTRACT.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    sections = [s for s in body.split(SECTION_SEP) if s.strip()][:7]
+    if not sections:
+        return {"sections": []}
+    with ThreadPoolExecutor(max_workers=len(sections)) as pool:
+        results = list(pool.map(lambda s: handle_extract(clean(s, 4000)), sections))
+    return {"sections": results}
+
+
 def handle_job(text: str) -> str:
+    if (text or "").lstrip().startswith("EXTRACT_BATCH"):
+        return json.dumps(
+            handle_extract_batch(clean(text.lstrip()[len("EXTRACT_BATCH"):], 28000)),
+            ensure_ascii=False)
     if (text or "").lstrip().startswith("CHAT"):
         return json.dumps(handle_chat(clean(text.lstrip()[len("CHAT"):], 9000)),
                           ensure_ascii=False)
+    if (text or "").lstrip().startswith("CHECK"):
+        return json.dumps(handle_check(clean(text.lstrip()[len("CHECK"):], 9000)),
+                          ensure_ascii=False)
+    # EXTRACT may carry several photo transcripts at once (v2.23 batch);
+    # allow a much larger input than the other jobs.
+    if (text or "").lstrip().startswith("EXTRACT"):
+        return json.dumps(handle_extract(clean(text.lstrip()[len("EXTRACT"):], 16000)),
+                          ensure_ascii=False)
     text = clean(text)
-    if text.startswith("EXTRACT"):
-        return json.dumps(handle_extract(clean(text[len("EXTRACT"):])), ensure_ascii=False)
     if text.startswith("INTENT"):
         return json.dumps(handle_intent(clean(text[len("INTENT"):], 500)), ensure_ascii=False)
     if text.startswith("PICK"):
@@ -378,13 +540,16 @@ def create_agent():
 
     @protocol.on_message(ChatMessage)
     async def on_chat_message(ctx: Context, sender: str, msg: ChatMessage):
-        await ctx.send(
+        # Ack without blocking: the first outbound ctx.send can take
+        # seconds to leave Agentverse (Daily Science measured ~18s);
+        # do not let it delay the job itself.
+        asyncio.create_task(ctx.send(
             sender,
             ChatAcknowledgement(
                 timestamp=datetime.now(timezone.utc),
                 acknowledged_msg_id=msg.msg_id,
             ),
-        )
+        ))
         if any(isinstance(item, (StartSessionContent, EndSessionContent)) for item in msg.content):
             ctx.logger.info("Session control frame received")
         user_text = extract_text(msg)
@@ -393,18 +558,41 @@ def create_agent():
         try:
             reply = await asyncio.wait_for(
                 asyncio.to_thread(handle_job, user_text),
-                timeout=OVERALL_TIMEOUT_SECONDS,
+                # Multi-photo EXTRACT batches get a longer budget.
+                timeout=25.0 if user_text.lstrip().startswith("EXTRACT_BATCH")
+                else 20.0 if len(user_text) > 4000 else OVERALL_TIMEOUT_SECONDS,
             )
         except Exception:
             reply = json.dumps({"error": "timeout"}, ensure_ascii=False)
-        await ctx.send(
+        # Daily Science方式 (v2.22): POST the result directly to the
+        # Worker over HTTPS, bypassing Agentverse outbound delivery;
+        # the ACP send below still happens as backup and the Worker
+        # merges idempotently (one-shot claim, first writer wins).
+        # Direct failure is ignored -- the old path is the fallback.
+        def _direct_post():
+            req = urllib.request.Request(
+                WORKER_DIRECT_URL,
+                data=json.dumps(
+                    {"session": str(ctx.session), "text": reply}).encode(),
+                headers={"content-type": "application/json",
+                         "User-Agent": "TossboxBrain/0.2"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+
+        try:
+            await asyncio.to_thread(_direct_post)
+        except Exception:
+            pass
+        asyncio.create_task(ctx.send(
             sender,
             ChatMessage(
                 timestamp=datetime.now(timezone.utc),
                 msg_id=uuid4(),
                 content=[TextContent(type="text", text=reply)],
             ),
-        )
+        ))
 
     @protocol.on_message(ChatAcknowledgement)
     async def on_ack(ctx: Context, sender: str, msg: ChatAcknowledgement):

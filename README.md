@@ -16,8 +16,7 @@ Companion: https://tossbox-merryshipmas2026.c8ev9.workers.dev/
 
 Secrets are never in this repo; they are injected via platform secret stores.
 
-Version: v2 (shipped in the app, 2026-12-21). Shipmas versions:
+Version: v3 (final submission state, 2026-12-21). Shipmas versions:
 v1 = first shipped version, then feedback-tied updates.
-Note: tossbox/core.mjs and tossbox/brain_agent.py in this v2 snapshot are
-approximate restorations from the nearest surviving backups; the exact
-v2-ship-time copies were overwritten by later iterations.
+Includes luxor-compare/: scripts that run real Luxor Sandbox sessions
+(browser screenshots, file round-trip, VM-style exec) used during the event.

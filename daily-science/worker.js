@@ -93,7 +93,7 @@ document.getElementById('go').onclick=async()=>{
   }
   finish('timeout');
 };
-</script></body></html>`;
+</script><script src="https://app.merryshipmas.com/u.js" data-project="app1-xryqoq-9c0ef6" defer></script></body></html>`;
 
 let schemaReady = null;
 async function ensureSchema(env) {
@@ -187,8 +187,10 @@ const FRAME_ORDER = ["hypothesis","design","theories","related_searches",
   "originality","related_card_1","related_card_2","related_card_3",
   "related_card_4","related_card_5","related_card_6","scholarmatch",
   "deepresearcher","graph","measurement","watch"];
+// Progress counts Our Agent (Daily Science) only; comparison
+// agents are not progress stages and carry no seconds.
 const PROGRESS_STAGES = ["hypothesis","graph","measurement","theories",
-  "design","watch","related_searches","scholarmatch","deepresearcher"];
+  "design","watch"];
 function parseFrames(reply){
   const frames={};
   for(const m of String(reply||"").matchAll(/<!--block:([a-z0-9_]+)-->\n([\s\S]*?)(?=\n\n<!--block:|$)/g))
@@ -310,7 +312,6 @@ async function routeFrame(env,session,key,block){
 function comparisonBlock(info, texts, jp, elapsedS){
   const head="### Comparison: "+info.name+" ("+info.handle+") / 比較対象："+info.name;
   const lines=[head,"",jp?info.note_jp:info.note_en];
-  if(elapsedS!=null)lines.push("- "+info.name+": "+elapsedS.toFixed(1)+"s");
   const text=texts.join("\n\n").replace(/Status: working/g,"")
     .replace(/<!--block:[a-z0-9_]+-->/g,"").slice(0,6000);
   const demoted=text.split("\n").map(line=>{
@@ -375,12 +376,12 @@ async function applyReply(env, session, text) {
     // Final Markdown parsed and routed into fixed frames; frames
     // already filled by deltas are kept if parsing finds nothing.
     const parsed=parseMarkdownFrames(text);
-    for(const [k,v] of Object.entries(parsed)) await routeFrame(env,session,k,v);
+    await Promise.all(Object.entries(parsed).map(([k,v])=>routeFrame(env,session,k,v)));
   }
   await env.DB.prepare("UPDATE jobs SET status=?,reply=?,updated_at=? WHERE session=? AND status<>'done'")
     .bind(working ? "working" : "done", replyText, Date.now(), session).run();
   if(!working&&!text.startsWith("Error ")&&!text.includes("Waiting for its reply")&&!text.includes("返答を待っています")){const jr=await env.DB.prepare("SELECT question FROM jobs WHERE session=?").bind(session).first();
-    if(jr){const qn=String(jr.question).trim().replace(/\s+/g," ");const hb=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("daily-science-agent-2026-12-20.54|"+qn));const hh=[...new Uint8Array(hb)].map(b=>b.toString(16).padStart(2,"0")).join("");
+    if(jr){const qn=String(jr.question).trim().replace(/\s+/g," ");const hb=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("daily-science-agent-2026-12-21.56|"+qn));const hh=[...new Uint8Array(hb)].map(b=>b.toString(16).padStart(2,"0")).join("");
     await env.DB.prepare("INSERT INTO qa_cache(hash,question,reply,created_at) VALUES(?,?,?,?) ON CONFLICT(hash) DO UPDATE SET reply=excluded.reply").bind(hh,jr.question,text,Date.now()).run();}}
 
 }
@@ -420,14 +421,15 @@ export default {
 
     if (url.pathname === "/api/ask" && request.method === "POST") {
       if (!env.ACP_CLIENT_SEED) return json({ error: "setup_pending: ACP_CLIENT_SEED not set" }, 503);
-      const { question } = await request.json().catch(() => ({}));
+      const { question, related_only } = await request.json().catch(() => ({}));
+      const relatedOnly = related_only === true;
       if (!question || !String(question).trim()) return json({ error: "question required" }, 400);
       await ensureSchema(env);
       const qnorm=String(question).trim().replace(/\s+/g," ");
-      const hashBuf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("daily-science-agent-2026-12-20.54|"+qnorm));
+      const hashBuf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("daily-science-agent-2026-12-21.56|"+qnorm));
       const qhash=[...new Uint8Array(hashBuf)].map(b=>b.toString(16).padStart(2,"0")).join("");
       const cached=await env.DB.prepare("SELECT reply FROM qa_cache WHERE hash=?").bind(qhash).first();
-      if(cached){const sid=crypto.randomUUID();const cframes=parseMarkdownFrames(cached.reply);await env.DB.prepare("INSERT INTO jobs(session,question,status,reply,created_at,updated_at,frames) VALUES(?,?,?,?,?,?,?)").bind(sid,String(question),"done",cached.reply,Date.now(),Date.now(),JSON.stringify(cframes)).run();await submitComparisons(env,ctx,sid,String(question));const row2=await env.DB.prepare("SELECT frames FROM jobs WHERE session=?").bind(sid).first();let cframes2=cframes;try{cframes2=JSON.parse(row2.frames||"{}");}catch(e){}return json({job_id:sid,status:"done",cached:true,frames:cframes2,frame_order:FRAME_ORDER,progress:progressOf(cframes2,"done")});}
+      if(cached){const sid=crypto.randomUUID();const cframes=parseMarkdownFrames(cached.reply);await env.DB.prepare("INSERT INTO jobs(session,question,status,reply,created_at,updated_at,frames) VALUES(?,?,?,?,?,?,?)").bind(sid,String(question),"done",cached.reply,Date.now(),Date.now(),JSON.stringify(cframes)).run();if(!relatedOnly)ctx.waitUntil(submitComparisons(env,ctx,sid,String(question)));const row2=await env.DB.prepare("SELECT frames FROM jobs WHERE session=?").bind(sid).first();let cframes2=cframes;try{cframes2=JSON.parse(row2.frames||"{}");}catch(e){}return json({job_id:sid,status:"done",cached:true,related_only:relatedOnly,frames:cframes2,frame_order:FRAME_ORDER,progress:progressOf(cframes2,"done")});}
       const active = await env.DB.prepare(
         "SELECT session FROM jobs WHERE status IN ('sent','acked','working') AND created_at > ?"
       ).bind(Date.now() - 60000).first();
@@ -444,15 +446,19 @@ export default {
       // and what must be decided. The agent's hypothesis delta
       // replaces this block by key when it arrives.
       const qtext=String(question).trim().slice(0,500);
-      const firstReply="## Daily Science\n\n<!--block:hypothesis-->\n"
-        +(jp?`### Testable hypothesis / 検証できる仮説\n\n${qtext}（学術的な問いに言い換えています）\n\n- 決めること: 何が変わるか / 何を測るか / 何と比較するか`
-            :`### Testable hypothesis / 検証できる仮説\n\n${qtext} (rewriting as an academic question)\n\n- To decide: what varies / what is measured / what is compared`)
-        +"\n\nStatus: working";
+      const firstReply=relatedOnly
+        ? "## Daily Science\n\n<!--block:related_searches-->\n"
+          +(jp?"#### Related research, multi-stage (OpenAlex + Crossref) / 関連研究・多段収集（OpenAlex + Crossref）\n\n- 関連文献を調べています…"
+              :"#### Related research, multi-stage (OpenAlex + Crossref) / 関連研究・多段収集（OpenAlex + Crossref）\n\n- Searching related research…")
+          +"\n\nStatus: working"
+        : "## Daily Science\n\n<!--block:hypothesis-->\n"
+          +(jp?`### Testable hypothesis / 検証できる仮説\n\n${qtext}（学術的な問いに言い換えています）\n\n- 決めること: 何が変わるか / 何を測るか / 何と比較するか`
+              :`### Testable hypothesis / 検証できる仮説\n\n${qtext} (rewriting as an academic question)\n\n- To decide: what varies / what is measured / what is compared`)
+          +"\n\nStatus: working";
       const seedFrames=parseFrames(firstReply);
       await env.DB.prepare(
         "INSERT INTO jobs(session,question,status,reply,created_at,updated_at,frames) VALUES(?,?,?,?,?,?,?)"
       ).bind(session, String(question), "sent", firstReply, Date.now(), Date.now(), JSON.stringify(seedFrames)).run();
-      await submitComparisons(env, ctx, session, String(question));
       // Submit in the background: the hypothesis frame is already
       // stored, so the client can poll immediately instead of
       // waiting for the mailbox submit round-trip.
@@ -471,9 +477,10 @@ export default {
             .bind(`submit failed: ${e}`, Date.now(), session).run();
         }
       })());
+      if (!relatedOnly) ctx.waitUntil(submitComparisons(env, ctx, session, String(question)));
       const seedRow=await env.DB.prepare("SELECT frames FROM jobs WHERE session=?").bind(session).first();
       let seedFrames2=seedFrames;try{seedFrames2=JSON.parse(seedRow.frames||"{}");}catch(e){}
-      return json({ job_id: session, status: "sent", frames: seedFrames2, frame_order: FRAME_ORDER, progress: progressOf(seedFrames2,"sent") });
+      return json({ job_id: session, status: "sent", related_only: relatedOnly, frames: seedFrames2, frame_order: FRAME_ORDER, progress: progressOf(seedFrames2,"sent") });
     }
 
     if (url.pathname === "/api/evaluate-best" && request.method === "POST") {
@@ -558,10 +565,9 @@ export default {
               const job=await env.DB.prepare(
                 "SELECT question FROM jobs WHERE session=?").bind(row.job_id).first();
               const jp=/[\u3040-\u30ff\u3400-\u9fff]/.test(job?.question||"");
-              const ackS=((Date.now()-row.created_at)/1000).toFixed(1);
               await routeFrame(env,row.job_id,compInfo.key,
                 comparisonBlock(compInfo,[],jp,null)
-                +"\n\n- Acknowledged / 受信確認: "+ackS+"s");
+                +"\n\n- Acknowledged / 受信確認");
             }
           }
         }

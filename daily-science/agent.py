@@ -127,8 +127,8 @@ except Exception:  # Local logic tests do not require uAgents.
 MAX_INPUT_CHARS = 900
 OVERALL_TIMEOUT_SECONDS = 70.0
 LLM_TIMEOUT_SECONDS = 12.0
-BUILD_ID = "daily-science-agent-2026-12-20.54"
-USER_AGENT = "DailyScience/1.57 (Merry Shipmas Fetch.ai agent)"
+BUILD_ID = "daily-science-agent-2026-12-21.56"
+USER_AGENT = "DailyScience/2.2 (Merry Shipmas Fetch.ai agent)"
 # Comparison target (user direction 2026-12-20): ScholarMatch is a
 # separate hosted agent that searches arXiv + OpenAlex and explains
 # why each paper fits. The same question is sent to it in parallel
@@ -1562,6 +1562,8 @@ def _labels(japanese: bool) -> dict:
             "comparison_none": "{name}から制限時間内に返答がありませんでした。",
             "comparison_pending": "返答を待っています（届いたら別タブに表示されます）。",
             "working": "考えています…",
+            "related_optional": "関連文献調査は初期応答には含めていません。調べる場合は、次に「関連文献を調べる: {question}」と送ってください。Web版では「関連文献を調べる」ボタンでも実行できます。",
+            "related_unavailable": "関連文献調査を実行できませんでした。元の問いを添えて、もう一度「関連文献を調べる: <問い>」と送ってください。",
         }
     return {**_HEADINGS,
         "none_theory": "No theory passed the context check (coined or wrong-sense terms are dropped).",
@@ -1578,6 +1580,8 @@ def _labels(japanese: bool) -> dict:
         "comparison_none": "{name} did not reply within the time limit.",
         "comparison_pending": "Waiting for its reply (it will appear in its tab when it arrives).",
         "working": "Working…",
+        "related_optional": "Related-research search is not part of this first reply. To run it, send next: \"Search related research: {question}\". On the web page, the Search related research button does the same.",
+        "related_unavailable": "Related-research search could not run. Send \"Search related research: <question>\" again with the original question.",
     }
 
 def block_hypothesis(academic_q: str, japanese: bool, level: int = 3) -> str:
@@ -1758,6 +1762,66 @@ def block_related(related: dict, japanese: bool, level: int = 4) -> str:
     return "\n\n".join(parts)
 
 
+def block_related_optional(question: str, japanese: bool,
+                           level: int = 4) -> str:
+    """Placeholder for the optional related-research phase.
+
+    The first reply is deliberately limited to the hypothesis,
+    causal graph, theories and design decision so it can meet
+    the Fetch.ai response SLA. Literature collection is a
+    separate user action, not silently omitted.
+    """
+    L = _labels(japanese)
+    return "\n\n".join([
+        f"{'#' * level} {L['related_head']}",
+        "- " + L["related_optional"].format(question=_md(question)),
+    ])
+
+
+def format_related_reply(question: str, related: dict | None,
+                         elapsed: float, used_llm: bool) -> str:
+    japanese = is_japanese(question)
+    L = _labels(japanese)
+    if related is None:
+        body = "\n\n".join([
+            f"#### {L['related_head']}",
+            "- " + L["related_unavailable"],
+        ])
+    else:
+        body = block_related(related, japanese)
+    return "\n\n".join([
+        "## Daily Science",
+        body,
+        f"{'asi1-mini staged + Crossref/OpenAlex check' if used_llm else 'deterministic fallback'} | {elapsed:.1f}s",
+        f"Build: {BUILD_ID}",
+    ])
+
+
+def parse_related_command(text: str) -> tuple[bool, str]:
+    """Return (related_only, question).
+
+    Web sends the same natural-language command as ASI:One users,
+    so both routes share one protocol. A bare command has no
+    question; the handler may fill it from the sender's last
+    question when that state happens to survive.
+    """
+    raw = clean_text(text)
+    patterns = (
+        r"^(?:関連文献|関連研究)(?:を)?(?:調べる|調べて|検索する|検索して)\s*[:：]\s*(.+)$",
+        r"^(?:search|find)\s+related\s+(?:research|literature|papers)\s*[:：]\s*(.+)$",
+    )
+    for pattern in patterns:
+        m = re.match(pattern, raw, re.I)
+        if m:
+            return True, clean_text(m.group(1))
+    if re.fullmatch(
+            r"(?:関連文献|関連研究)(?:を)?(?:調べる|調べて|検索する|検索して)|"
+            r"(?:search|find)\s+related\s+(?:research|literature|papers)",
+            raw, re.I):
+        return True, ""
+    return False, raw
+
+
 def block_graph(graph: dict, japanese: bool, level: int = 4) -> str:
     L = _labels(japanese)
     candidates = graph.get("candidates") or []
@@ -1848,6 +1912,8 @@ def format_reply(question: str, result: dict, elapsed: float, used_llm: bool) ->
              block_theories(result["kept"], candidates, japanese)]
     if result.get("related") is not None:
         parts.append(block_related(result["related"], japanese))
+    else:
+        parts.append(block_related_optional(question, japanese))
     for agent_info in COMPARISON_AGENTS:
         comp = (result.get("comparisons") or {}).get(agent_info["key"])
         if comp is not None:
@@ -1855,19 +1921,26 @@ def format_reply(question: str, result: dict, elapsed: float, used_llm: bool) ->
     parts += [block_graph(graph, japanese),
               block_measurement(result["measurement"], japanese),
               block_watch(result["design"], graph, result["dropped"], japanese),
-              f"{'asi1-mini staged + Crossref/OpenAlex check' if used_llm else 'deterministic fallback'} | {elapsed:.1f}s",
+              f"{('asi1-mini staged + Crossref/OpenAlex check' if result.get('related') is not None else 'asi1-mini staged + Crossref theory check; related research optional') if used_llm else 'deterministic fallback'} | {elapsed:.1f}s",
               f"Build: {BUILD_ID}"]
     return "\n\n".join(parts)
 
 
-async def build_reply(user_text: str, emit=None, compare=None) -> str:
+async def build_reply(user_text: str, emit=None, compare=None,
+                      include_related: bool | None = None) -> str:
     """emit(partial_text) is awaited with a snapshot ending in
     'Status: working' each time a stage completes, so small blocks
     appear sequentially instead of after the whole wait. Blocks are
     keyed: a later snapshot replaces a pending block in place
     (theory candidates -> verified theories, searches -> cards)."""
     started = time.perf_counter()
-    question = clean_text(user_text)
+    related_only, question = parse_related_command(user_text)
+    if include_related is None:
+        include_related = related_only
+    if related_only and not question:
+        japanese = is_japanese(user_text)
+        return format_related_reply(
+            user_text, None, time.perf_counter() - started, False)
     if not question:
         return f"Send one daily question or hypothesis.\n\nBuild: {BUILD_ID}"
     japanese = is_japanese(question)
@@ -1902,7 +1975,7 @@ async def build_reply(user_text: str, emit=None, compare=None) -> str:
     # to each comparison agent, and each block is shown as soon as
     # that agent replies, independent of every stage below.
     comparison_tasks = {}
-    if compare is not None:
+    if compare is not None and not related_only:
         comparison_query = question.split("Prior context (excerpt):")[0].strip()
 
         async def _compare_and_show(agent_info):
@@ -1948,6 +2021,9 @@ async def build_reply(user_text: str, emit=None, compare=None) -> str:
         return out
 
     if not (os.getenv("ASI1_API_KEY", "").strip() and os.getenv("ASI1_BASE_URL", "").strip()):
+        if related_only:
+            return format_related_reply(
+                question, None, time.perf_counter() - started, False)
         fallback = deterministic_fallback(question, japanese)
         fallback["comparisons"] = await _comparison_results()
         return format_reply(question, fallback,
@@ -1963,13 +2039,15 @@ async def build_reply(user_text: str, emit=None, compare=None) -> str:
         graph_task = asyncio.create_task(asyncio.to_thread(
             stage3_causal_graph, question, japanese))
         academic_q = await academic_task
-        await show("hypothesis", block_hypothesis(academic_q, japanese))
+        if not related_only:
+            await show("hypothesis", block_hypothesis(academic_q, japanese))
         graph = await graph_task
         fallback = deterministic_fallback(question, japanese)
         if not (graph.get("cause") and graph.get("result")):
             graph = fallback["graph"]
         candidates = graph.get("candidates") or []
-        await show("graph", block_graph(graph, japanese, level=3))
+        if not related_only:
+            await show("graph", block_graph(graph, japanese, level=3))
         measure_items = [graph["cause"], graph["result"]]
         if candidates:
             measure_items.append(candidates[0]["node"])
@@ -1986,14 +2064,18 @@ async def build_reply(user_text: str, emit=None, compare=None) -> str:
         # research all use the names + links only, so none of them
         # wait for the per-term explanations; explanations run
         # alongside and feed only the Crossref verification.
-        measurement_task = asyncio.create_task(measurement_pipeline())
+        measurement_task = None
+        if not related_only:
+            measurement_task = asyncio.create_task(measurement_pipeline())
         selected = await asyncio.to_thread(
             stage2_theories, academic_q, graph, japanese)
-        if selected:
+        if selected and not related_only:
             await show("theories", block_theories(
                 selected, candidates, japanese, level=3, pending=True))
-        explain_task = asyncio.create_task(
-            explain_theories(selected, japanese))
+        explain_task = None
+        if not related_only:
+            explain_task = asyncio.create_task(
+                explain_theories(selected, japanese))
 
         related_plan = {}
 
@@ -2011,9 +2093,29 @@ async def build_reply(user_text: str, emit=None, compare=None) -> str:
             else:
                 await show(key, block_related_card(payload, japanese))
 
-        related_task = asyncio.create_task(related_research(
-            academic_q, graph, selected,
-            progress=related_progress, japanese=japanese))
+        if related_only:
+            # Additional action: rerun only the prerequisites the
+            # literature phase actually consumes (academic
+            # question, graph, selected theory names). Measurement,
+            # design, theory explanation/verification and
+            # comparison agents are not repeated.
+            related = await related_research(
+                academic_q, graph, selected,
+                progress=related_progress, japanese=japanese)
+            reply = format_related_reply(
+                question, related, time.perf_counter() - started, True)
+            if emit_tasks:
+                await asyncio.gather(*emit_tasks, return_exceptions=True)
+            return reply
+
+        related_task = None
+        if include_related:
+            related_task = asyncio.create_task(related_research(
+                academic_q, graph, selected,
+                progress=related_progress, japanese=japanese))
+        else:
+            await show("related_searches", block_related_optional(
+                question, japanese, level=3))
         measurement = await measurement_task
 
         async def design_pipeline():
@@ -2039,7 +2141,7 @@ async def build_reply(user_text: str, emit=None, compare=None) -> str:
         shown = design if any(design) else fallback["design"]
         await show("watch", block_watch(shown, graph, dropped,
                                         japanese, level=3))
-        related = await related_task
+        related = await related_task if related_task is not None else None
         result = {
             "academic_q": academic_q or fallback["academic_q"],
             "kept": kept, "dropped": dropped, "related": related,
@@ -2054,6 +2156,9 @@ async def build_reply(user_text: str, emit=None, compare=None) -> str:
             await asyncio.gather(*emit_tasks, return_exceptions=True)
         return reply
     except Exception:
+        if related_only:
+            return format_related_reply(
+                question, None, time.perf_counter() - started, False)
         fallback = deterministic_fallback(question, japanese)
         fallback["comparisons"] = await _comparison_results()
         return format_reply(question, fallback,
@@ -2083,6 +2188,7 @@ def create_agent():
     # user question (that would recurse).
     pending_comparison: dict[str, list[dict]] = {
         a["address"]: [] for a in COMPARISON_AGENTS}
+    last_question_by_sender: dict[str, str] = {}
     comparison_by_address = {a["address"]: a for a in COMPARISON_AGENTS}
 
     def _schedule_resolve(entry, quiet):
@@ -2138,6 +2244,13 @@ def create_agent():
         user_text = extract_text(msg)
         if not user_text:
             return
+        related_only, parsed_question = parse_related_command(user_text)
+        if related_only and not parsed_question:
+            previous = last_question_by_sender.get(sender, "")
+            if previous:
+                user_text = f"関連文献を調べる: {previous}"
+        elif not related_only:
+            last_question_by_sender[sender] = parsed_question
         def _direct_post(text: str):
             req = urllib.request.Request(
                 WEB_DIRECT_URL,
@@ -2215,9 +2328,14 @@ def create_agent():
                 timeout=OVERALL_TIMEOUT_SECONDS
             )
         except Exception:
-            q = clean_text(user_text)
-            reply = format_reply(q, deterministic_fallback(q, is_japanese(q)),
-                                 OVERALL_TIMEOUT_SECONDS, False)
+            related_only, q = parse_related_command(user_text)
+            if related_only:
+                reply = format_related_reply(
+                    q or user_text, None, OVERALL_TIMEOUT_SECONDS, False)
+            else:
+                reply = format_reply(
+                    q, deterministic_fallback(q, is_japanese(q)),
+                    OVERALL_TIMEOUT_SECONDS, False)
         await emit(reply)
 
     @protocol.on_message(ChatAcknowledgement)
